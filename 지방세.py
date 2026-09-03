@@ -21,6 +21,7 @@ import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 
@@ -409,14 +410,57 @@ class WetaxBot:
         fr.locator("#condDlgpNoEnc1").fill(d1)
         fr.locator("#condDlgpNoEnc2").fill(d2)
         fr.locator("#btnDlgpSearch").click()
-        radio = fr.locator("input[name=rdo_tbl_listDlgpUser]")
+
+        # 검색 전부터 DOM에 남아 있는 빈 템플릿 radio가 아니라 검색 결과 행의
+        # 이름/주민번호가 실제로 렌더링될 때까지 기다린다.
+        matching_rows = fr.locator("tr").filter(has_text=name).filter(has_text=d1)
         try:
-            radio.first.wait_for(state="attached", timeout=15000)
+            matching_rows.first.wait_for(state="visible", timeout=15000)
         except Exception:
             raise RuntimeError("위임자 목록에서 해당 납세자를 찾지 못했습니다. (위임 등록/동의 상태 확인)")
-        radio.first.evaluate("el => el.click()")
-        fr.locator("#btnDlgpSelect").click()
-        page.wait_for_timeout(1000)
+
+        selected_row = matching_rows.first
+        selected_radio = selected_row.locator(
+            "input[name=rdo_tbl_listDlgpUser]"
+        ).first
+        if selected_radio.count() == 0:
+            raise RuntimeError(
+                "일치하는 위임자 행에서 선택 버튼을 찾지 못했습니다."
+            )
+
+        # 위택스 표는 native radio를 숨기고 label/셀을 실제 클릭 영역으로 쓰므로
+        # 보이는 label을 우선 클릭하고, 없으면 화면의 첫 번째(선택) 셀을 클릭한다.
+        radio_id = selected_radio.get_attribute("id")
+        label = selected_row.locator(f'label[for="{radio_id}"]') if radio_id else None
+        if label is not None and label.count() and label.first.is_visible():
+            label.first.click()
+        else:
+            selected_row.locator("td").first.click()
+
+        # 위택스 이벤트 핸들러가 선택 상태를 갱신할 짧은 시간을 허용한다.
+        for _ in range(10):
+            if selected_radio.is_checked():
+                break
+            page.wait_for_timeout(100)
+
+        if not selected_radio.is_checked():
+            raise RuntimeError(
+                "위임자 행의 선택 표시를 눌렀지만 선택 상태가 반영되지 않았습니다."
+            )
+
+        select_button = fr.locator("#btnDlgpSelect:visible")
+        select_button.wait_for(state="visible", timeout=5000)
+        select_button.click()
+        try:
+            # 선택 팝업이 열린 상태에서 다음 버튼을 누르면 화면 뒤쪽만 조작하게 된다.
+            # 반드시 팝업 종료를 확인한 뒤 발급대상 조회로 진행한다.
+            page.locator("iframe[name=cmnPopup_dlgp]").wait_for(
+                state="hidden", timeout=10000
+            )
+        except Exception:
+            raise RuntimeError(
+                "위임자 선택 창이 닫히지 않았습니다. 목록의 선택 칸과 [선택] 버튼을 확인해 주세요."
+            )
         self.check_stop()
 
         self.log("발급대상 조회")
@@ -585,19 +629,27 @@ class App(tk.Tk):
             pass
         super().__init__()
         self.title("위택스 위임자 등록 자동화")
-        self.ui_font = ("맑은 고딕", 10)
-        self.option_add("*Font", self.ui_font)
+        # Windows IME가 조합 중인 마지막 한글만 별도 글꼴/배율로 그리지 않도록
+        # point 단위 튜플 대신 DPI를 반영한 하나의 named pixel font를 공유한다.
+        # 음수 size는 Tk에서 pixel 단위이므로 IME와 Tk의 DPI 이중 환산도 피한다.
+        font_pixels = max(1, round(self.winfo_fpixels("1i") * 10 / 72))
+        self.ui_font = tkfont.Font(
+            self, name="WetaxUIFont", family="맑은 고딕", size=-font_pixels
+        )
+        self.option_add("*Font", self.ui_font.name)
         style = ttk.Style(self)
         for cls in ("TLabel", "TButton", "TCheckbutton", "TEntry", "TSpinbox"):
             style.configure(cls, font=self.ui_font)
-        self.geometry("640x580")
-        self.resizable(False, False)
+        self.geometry("1380x720")
+        self.minsize(1100, 620)
+        self.resizable(True, True)
         self.cfg = load_config()
         self._build()
 
     def _build(self):
         frm = ttk.Frame(self, padding=14)
         frm.pack(fill="both", expand=True)
+        frm.rowconfigure(9, weight=1)
 
         ttk.Label(frm, text="이름").grid(row=0, column=0, sticky="w", pady=4)
         self.name_var = tk.StringVar()
@@ -661,7 +713,11 @@ class App(tk.Tk):
         self.do_delegate_var = tk.BooleanVar(value=True)
         self.do_issue_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(step_row, text="위임자 등록", variable=self.do_delegate_var).pack(side="left")
-        ttk.Checkbutton(step_row, text="과세증명서 발급", variable=self.do_issue_var).pack(side="left", padx=8)
+        ttk.Checkbutton(
+            step_row,
+            text="과세내역 조회 후 선택 발급",
+            variable=self.do_issue_var,
+        ).pack(side="left", padx=8)
 
         btn_row = ttk.Frame(frm)
         btn_row.grid(row=7, column=1, sticky="e", pady=10)
@@ -672,8 +728,26 @@ class App(tk.Tk):
         self.stop_event = threading.Event()
 
         ttk.Label(frm, text="진행 로그").grid(row=8, column=0, sticky="nw")
-        self.log_box = tk.Text(frm, height=14, width=64, state="disabled")
-        self.log_box.grid(row=8, column=1, sticky="w")
+        self.log_box = tk.Text(frm, height=7, width=58, state="disabled")
+        self.log_box.grid(row=8, column=1, sticky="nsew")
+
+        ttk.Separator(frm, orient="vertical").grid(
+            row=0, column=2, rowspan=10, sticky="ns", padx=(14, 8)
+        )
+        self.selection_host = ttk.Frame(frm)
+        self.selection_host.grid(row=0, column=3, rowspan=10, sticky="nsew")
+        frm.columnconfigure(3, weight=1)
+        self._show_selection_status(
+            "과세내역을 조회하면 이곳에 연도별 발급 항목이 표시됩니다."
+        )
+
+    def _show_selection_status(self, text):
+        """메인 화면 오른쪽의 발급 항목 영역을 안내 문구로 바꾼다."""
+        for child in self.selection_host.winfo_children():
+            child.destroy()
+        box = ttk.LabelFrame(self.selection_host, text="발급 항목 선택", padding=12)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text=text, wraplength=650).pack(anchor="nw")
 
     def _on_rrn1_change(self, *_):
         v = self.rrn1_var.get()
@@ -751,19 +825,24 @@ class App(tk.Tk):
         threading.Thread(target=self._worker, args=(name, rrn, pw, cert_index), daemon=True).start()
 
     def _choose_items(self, items):
-        """워커 스레드에서 호출: 연도별 항목 선택창을 띄우고 사용자의 선택을 기다린다."""
+        """워커 스레드에서 호출: 메인 화면에 항목을 표시하고 선택을 기다린다."""
         done = threading.Event()
         result = []
 
         def build():
-            win = tk.Toplevel(self)
-            win.title("발급 항목 선택")
-            win.geometry("860x560")
-            win.grab_set()
-            ttk.Label(win, text="발급할 항목을 체크한 뒤 [선택 항목 발급]을 누르세요.").pack(anchor="w", padx=10, pady=6)
+            for child in self.selection_host.winfo_children():
+                child.destroy()
+            panel = ttk.LabelFrame(
+                self.selection_host, text="발급 항목 선택", padding=8
+            )
+            panel.pack(fill="both", expand=True)
+            ttk.Label(
+                panel,
+                text="발급할 항목을 체크한 뒤 [선택 항목 발급]을 누르세요.",
+            ).pack(anchor="w", pady=(0, 6))
 
-            outer = ttk.Frame(win)
-            outer.pack(fill="both", expand=True, padx=10)
+            outer = ttk.Frame(panel)
+            outer.pack(fill="both", expand=True)
             canvas = tk.Canvas(outer, highlightthickness=0)
             sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
             inner = ttk.Frame(canvas)
@@ -783,35 +862,46 @@ class App(tk.Tk):
                 yvars = []
                 head = ttk.Frame(yf)
                 head.pack(fill="x")
-                all_var = tk.BooleanVar(value=True)
+                all_var = tk.BooleanVar(value=False)
 
                 def toggle_all(v=all_var, lst=yvars):
                     for bv in lst:
                         bv.set(v.get())
                 ttk.Checkbutton(head, text="전체 선택", variable=all_var, command=toggle_all).pack(anchor="w", padx=6)
                 for it in year_items:
-                    bv = tk.BooleanVar(value=True)
+                    # 조회 결과는 확인용으로 먼저 보여 주고, 사용자가 직접 고른
+                    # 항목만 발급하도록 모든 항목을 미선택 상태로 시작한다.
+                    bv = tk.BooleanVar(value=False)
                     txt = f"{it['세목명']}  |  {it['과세대상']}  |  {it['관할']}  |  {it['부과년월']}"
                     ttk.Checkbutton(yf, text=txt, variable=bv).pack(anchor="w", padx=18)
                     yvars.append(bv)
                     vars_.append((bv, it))
 
-            btns = ttk.Frame(win)
-            btns.pack(fill="x", pady=8, padx=10)
+            btns = ttk.Frame(panel)
+            btns.pack(fill="x", pady=(8, 0))
 
             def ok():
-                result.extend(it for bv, it in vars_ if bv.get())
+                chosen = [it for bv, it in vars_ if bv.get()]
+                if not chosen:
+                    messagebox.showwarning(
+                        "발급 항목 선택",
+                        "발급할 항목을 하나 이상 체크해 주세요.",
+                        parent=self,
+                    )
+                    return
+                result.extend(chosen)
                 canvas.unbind_all("<MouseWheel>")
-                win.destroy()
+                self._show_selection_status(
+                    f"선택한 {len(chosen)}개 항목의 발급을 처리하고 있습니다."
+                )
                 done.set()
 
             def cancel():
                 canvas.unbind_all("<MouseWheel>")
-                win.destroy()
+                self._show_selection_status("발급 항목 선택이 취소되었습니다.")
                 done.set()
             ttk.Button(btns, text="선택 항목 발급", command=ok).pack(side="right", padx=4)
             ttk.Button(btns, text="취소", command=cancel).pack(side="right")
-            win.protocol("WM_DELETE_WINDOW", cancel)
 
         self.after(0, build)
         self.log("항목 선택 대기 중...")

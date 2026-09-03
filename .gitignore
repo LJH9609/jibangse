@@ -1,0 +1,7 @@
+# 개인정보/세션
+config.json
+.browser_profile/
+output/
+# python
+__pycache__/
+*.pyc

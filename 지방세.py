@@ -1,0 +1,893 @@
+# -*- coding: utf-8 -*-
+"""
+위택스 위임자 등록 / 지방세 과세증명서 발급 자동화 GUI
+
+흐름
+  1단계: 위택스 공동인증서 로그인
+  2단계: 위임자등록서식.xlsx 에 이름/주민번호 입력 (나머지는 기본값)
+  3단계: 위임 > 위임자 등록 > 세무사 > 서식 업로드 > 위임자 검증 > 동의 > 등록
+
+실행:  python wetax_gui.py
+필요:  pip install playwright pywin32 pywinauto  /  python -m playwright install chromium
+"""
+import base64
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import tkinter as tk
+from datetime import datetime
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+
+BASE_DIR = Path(__file__).resolve().parent
+TEMPLATE_XLSX = BASE_DIR / "위임자등록서식.xlsx"
+OUT_DIR = BASE_DIR / "output"
+CONFIG_PATH = BASE_DIR / "config.json"
+USER_DATA_DIR = BASE_DIR / ".browser_profile"
+
+WETAX_MAIN = "https://www.wetax.go.kr/main.do"
+WETAX_LOGIN = "https://www.wetax.go.kr/login.do"
+WETAX_DELEGATE = "https://www.wetax.go.kr/etq/taf/tai/i0201/I020102M01.do"
+WETAX_CERT_APPLY = "https://www.wetax.go.kr/etq/etm/cti/G010301M91.do"   # 지방세 과세증명서 발급신청
+WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문서발급 신청내역
+
+# 전화/이메일/설정이유 기본값은 서식 3행(010-0000-0000 / dd@naver.com / 신고위임)을 그대로 사용
+
+
+# ----------------------------------------------------------------------------
+# 비밀번호 보안 저장 (Windows DPAPI)  -> config.json 에는 암호문만 저장됨
+# ----------------------------------------------------------------------------
+def _protect(text: str) -> str:
+    try:
+        import win32crypt  # pywin32
+        blob = win32crypt.CryptProtectData(text.encode("utf-8"), "wetax", None, None, None, 0)
+        return "dpapi:" + base64.b64encode(blob).decode()
+    except Exception:
+        return "b64:" + base64.b64encode(text.encode("utf-8")).decode()
+
+
+def _unprotect(token: str) -> str:
+    if token.startswith("dpapi:"):
+        import win32crypt
+        raw = base64.b64decode(token[6:])
+        return win32crypt.CryptUnprotectData(raw, None, None, None, 0)[1].decode("utf-8")
+    if token.startswith("b64:"):
+        return base64.b64decode(token[4:]).decode("utf-8")
+    return token
+
+
+def load_config() -> dict:
+    if CONFIG_PATH.exists():
+        try:
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ----------------------------------------------------------------------------
+# 2단계: 엑셀 생성
+# ----------------------------------------------------------------------------
+def make_delegate_excel(name: str, rrn: str) -> Path:
+    """
+    원본 서식(xlsx=zip)을 그대로 복사하되, A3/B3 가 가리키는 sharedStrings 항목만
+    이름/주민번호로 교체한다. (openpyxl 로 재저장하면 inlineStr 로 바뀌어
+    위택스에서 '엑셀 컬럼 규격에 맞지 않습니다' 오류가 남)
+    나머지 열(전화/이메일/설정이유)은 서식에 들어있는 기본값을 그대로 사용.
+    """
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    if not TEMPLATE_XLSX.exists():
+        raise FileNotFoundError(f"서식 파일이 없습니다: {TEMPLATE_XLSX}")
+    OUT_DIR.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out = OUT_DIR / f"위임자등록_{name}_{stamp}.xlsx"
+
+    with zipfile.ZipFile(TEMPLATE_XLSX) as zin:
+        sheet = zin.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        sst = zin.read("xl/sharedStrings.xml").decode("utf-8")
+
+        def sst_index(cell):
+            m = re.search(r'<c r="%s"[^>]*t="s"[^>]*>\s*<v>(\d+)</v>' % cell, sheet)
+            if not m:
+                raise RuntimeError(f"서식의 {cell} 셀이 문자열 셀이 아닙니다. 원본 서식을 확인하세요.")
+            return int(m.group(1))
+
+        targets = {sst_index("A3"): name, sst_index("B3"): rrn}
+
+        parts = re.split(r"(<si>.*?</si>)", sst, flags=re.S)
+        idx = 0
+        for i, part in enumerate(parts):
+            if part.startswith("<si>"):
+                if idx in targets:
+                    parts[i] = "<si><t>%s</t></si>" % escape(targets[idx])
+                idx += 1
+        new_sst = "".join(parts)
+
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "xl/sharedStrings.xml":
+                    data = new_sst.encode("utf-8")
+                zout.writestr(item, data)
+    return out
+
+
+def normalize_rrn(rrn: str) -> str:
+    digits = re.sub(r"\D", "", rrn)
+    if len(digits) != 13:
+        raise ValueError("주민등록번호는 숫자 13자리여야 합니다.")
+    return f"{digits[:6]}-{digits[6:]}"
+
+
+# ----------------------------------------------------------------------------
+# 브라우저 자동화 (Playwright)
+# ----------------------------------------------------------------------------
+class StopRequested(Exception):
+    pass
+
+
+class WetaxBot:
+    def __init__(self, log, cert_password: str, cert_index: int = 1, stop_event=None):
+        self.log = log
+        self.stop_event = stop_event
+        self.cert_password = cert_password
+        self.cert_index = max(1, int(cert_index))
+        self.pw = None
+        self.ctx = None
+        self.page = None
+        self.last_dialog = None
+
+    # -- 공통 ---------------------------------------------------------------
+    def start(self):
+        from playwright.sync_api import sync_playwright
+
+        self.pw = sync_playwright().start()
+        USER_DATA_DIR.mkdir(exist_ok=True)
+        # persistent context: 인증서 프로그램 권한/쿠키가 유지되어 재실행 시 편함
+        opts = dict(headless=False, args=["--start-maximized"], no_viewport=True)
+        try:
+            # 설치된 크롬 사용 (인증서 모듈 호환)
+            self.ctx = self.pw.chromium.launch_persistent_context(str(USER_DATA_DIR), channel="chrome", **opts)
+        except Exception as e:
+            self.log(f"크롬 실행 실패, 내장 크로미움으로 실행: {e}")
+            self.ctx = self.pw.chromium.launch_persistent_context(str(USER_DATA_DIR), **opts)
+        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+        self.page.set_default_timeout(20000)
+        # confirm/alert 자동 확인
+        self.page.on("dialog", self._on_dialog)
+
+    def _on_dialog(self, d):
+        self.last_dialog = d.message
+        self.log(f"[대화상자] {d.message}")
+        d.accept()
+
+    def _stopped(self) -> bool:
+        return bool(self.stop_event and self.stop_event.is_set())
+
+    def check_stop(self):
+        if self._stopped():
+            raise StopRequested()
+
+    def close(self):
+        try:
+            if self.ctx:
+                self.ctx.close()
+        finally:
+            if self.pw:
+                self.pw.stop()
+
+    def close_popups(self):
+        """'오늘 하루 그만보기' 류 팝업 닫기 (빠른 1회 처리)"""
+        try:
+            self.page.evaluate(r"""() => {
+                const re = /오늘\s*하루\s*그만\s*보기/;
+                for (const el of document.querySelectorAll('label, span, a, button')) {
+                    if (re.test(el.textContent) && el.offsetParent !== null) el.click();
+                }
+                for (const el of document.querySelectorAll('a, button')) {
+                    if (/^\s*닫기\s*$/.test(el.textContent) && el.offsetParent !== null) el.click();
+                }
+            }""")
+        except Exception:
+            pass
+
+    def is_logged_in(self) -> bool:
+        try:
+            return self.page.locator("a", has_text="로그아웃").first.is_visible(timeout=300)
+        except Exception:
+            return False
+
+    # -- 1단계 ---------------------------------------------------------------
+    def login(self):
+        page = self.page
+        self.log("1단계: 위택스 접속")
+        page.goto(WETAX_MAIN, wait_until="domcontentloaded")
+        page.wait_for_timeout(500)
+        self.close_popups()
+        self.check_stop()
+
+        if self.is_logged_in():
+            self.log("이미 로그인되어 있습니다.")
+            return
+
+        page.goto(WETAX_LOGIN, wait_until="domcontentloaded")
+        page.wait_for_timeout(500)
+        self.close_popups()
+        self.check_stop()
+
+        # 공동인증서 버튼
+        self.log("공동인증서 로그인 선택")
+        btn = page.locator("#btnCertLogin")
+        if btn.count() == 0:
+            btn = page.locator("a, button").filter(has_text=re.compile(r"공동\s*인증서")).first
+        btn.click()
+
+        # 인증서 창("전자 서명 작성", 별도 Windows 창)에 비밀번호 입력
+        self.log("인증서 창 대기")
+        if self._fill_cert_dialog():
+            self.log("인증서 비밀번호 입력 후 확인")
+        else:
+            self.log("인증서 창을 자동으로 처리하지 못했습니다. 직접 인증서 로그인을 완료해 주세요.")
+
+        # 로그인 완료 대기 (최대 3분)
+        for _ in range(360):
+            self.check_stop()
+            if self.is_logged_in():
+                self.log("로그인 완료")
+                self.close_popups()
+                return
+            time.sleep(0.5)
+        raise RuntimeError("로그인 완료를 확인하지 못했습니다.")
+
+    def _fill_cert_dialog(self, timeout=30) -> bool:
+        """'전자 서명 작성' 창 처리. 마우스/포커스를 빼앗지 않는다.
+        - 인증서 선택: UIA SelectionItem
+        - 암호 입력   : Win32 WM_CHAR (키 입력과 동일 경로, 포커스 불필요)
+        - 확인 버튼   : UIA Invoke
+        """
+        try:
+            import win32con
+            import win32gui
+            from pywinauto.controls.uiawrapper import UIAWrapper
+            from pywinauto.uia_element_info import UIAElementInfo
+        except ImportError as e:
+            self.log(f"필요 패키지 없음({e}): pip install pywin32 pywinauto")
+            return False
+
+        # 1) 창 핸들을 빠르게 찾기 (EnumWindows 폴링)
+        hwnd = None
+        deadline = time.time() + timeout
+        while time.time() < deadline and not self._stopped():
+            found = []
+            win32gui.EnumWindows(
+                lambda h, acc: acc.append(h)
+                if win32gui.IsWindowVisible(h) and "전자 서명 작성" in win32gui.GetWindowText(h) else None,
+                found)
+            if found:
+                hwnd = found[0]
+                break
+            time.sleep(0.2)
+        if hwnd is None:
+            return False
+
+        try:
+            w = UIAWrapper(UIAElementInfo(hwnd))
+            kids = w.children()
+
+            # 2) 인증서 선택 (마우스 없이)
+            lst = [c for c in kids if c.friendly_class_name() == "ListBox"][0]
+            items = [c for c in lst.children() if c.friendly_class_name() == "ListItem"]
+            if not items:
+                self.log("인증서 목록이 비어 있습니다.")
+                return False
+            idx = min(self.cert_index, len(items)) - 1
+            if idx != self.cert_index - 1:
+                self.log(f"인증서가 {len(items)}개뿐이라 {idx + 1}번째를 선택합니다.")
+            items[idx].select()
+            self.log(f"인증서 {idx + 1}번째 선택")
+
+            # 3) 암호 입력 (WM_CHAR, 포커스 불필요)
+            edits = []
+            win32gui.EnumChildWindows(
+                hwnd, lambda h, acc: acc.append(h) if win32gui.GetClassName(h) == "Edit" else None, edits)
+            edit_hwnd = edits[0]
+            win32gui.SendMessage(edit_hwnd, win32con.WM_SETTEXT, 0, "")
+            for ch in self.cert_password:
+                win32gui.SendMessage(edit_hwnd, win32con.WM_CHAR, ord(ch), 0)
+            n = win32gui.SendMessage(edit_hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
+            if n != len(self.cert_password):
+                win32gui.SendMessage(edit_hwnd, win32con.WM_SETTEXT, 0, self.cert_password)
+                n = win32gui.SendMessage(edit_hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
+            if n != len(self.cert_password):
+                self.log("암호 입력 길이가 맞지 않습니다. 직접 입력해 주세요.")
+                return False
+
+            # 4) 확인 (UIA Invoke)
+            ok = [c for c in kids if c.friendly_class_name() == "Button" and c.window_text() == "확인"][0]
+            ok.invoke()
+            return True
+        except Exception as e:
+            self.log(f"인증서 창 처리 오류: {e}")
+            return False
+
+    # -- 3단계 ---------------------------------------------------------------
+    def register_delegate(self, xlsx: Path):
+        page = self.page
+        self.log("3단계: 위임자 등록 페이지 이동")
+        page.goto(WETAX_DELEGATE, wait_until="domcontentloaded")
+        page.wait_for_timeout(500)
+        self.close_popups()
+        self.check_stop()
+
+        self.log("수임인 구분: 세무사")
+        page.select_option("#anmQlfcCd", "02")
+        page.wait_for_timeout(500)
+
+        self.log(f"서식 업로드: {xlsx.name}")
+        page.set_input_files("#file_upload_0_", str(xlsx))
+        page.wait_for_timeout(1000)
+
+        self.check_stop()
+        self.log("위임자 검증")
+        self.last_dialog = None
+        page.click("#btnVerifyDlgp")
+        page.wait_for_timeout(3000)
+        self.close_popups()
+
+        # 검증 결과: 동의 체크박스가 나타나야 정상
+        label = page.locator("label[for=divAttentionYn]")
+        try:
+            label.wait_for(state="visible", timeout=30000)
+        except Exception:
+            msg = self.last_dialog or "동의 항목이 나타나지 않았습니다."
+            raise RuntimeError(f"위임자 검증 실패: {msg}")
+
+        self.log("동의합니다 체크")
+        cb = page.locator("#divAttentionYn")
+        label.click()
+        page.wait_for_timeout(500)
+        if not cb.is_checked():
+            page.evaluate("document.querySelector('#divAttentionYn').click()")
+        if not cb.is_checked():
+            raise RuntimeError("동의 체크에 실패했습니다.")
+
+        self.check_stop()
+        self.log("등록 클릭")
+        page.click("#btnRegisterDlgp")
+        page.wait_for_timeout(3000)
+        self.close_popups()
+        self.log("위임자 등록 요청 완료 (결과는 브라우저 화면을 확인하세요)")
+
+
+    # -- 4단계 ---------------------------------------------------------------
+    def _set_search_year(self, year: int):
+        self.page.evaluate("""(y) => {
+            for (const id of ['bgngTxyr', 'endTxyr']) {
+                const e = document.getElementById(id);
+                e.value = String(y);
+                e.dispatchEvent(new Event('input', {bubbles: true}));
+                e.dispatchEvent(new Event('change', {bubbles: true}));
+            }
+        }""", year)
+
+    def _read_search_rows(self):
+        """발급대상 조회 팝업의 결과 행 읽기: [{key, 세목명, 과세대상, 관할, 부과년월, checked}]"""
+        return self.page.evaluate("""() =>
+            Array.from(document.querySelectorAll('input[name=chkItem]')).map((c, i) => {
+                const cells = Array.from(c.closest('tr').cells).slice(1)
+                    .map(td => td.textContent.trim().replace(/\\s+/g, ' '));
+                return {idx: i, key: cells.join('|'), 세목명: cells[0] || '', 과세대상: cells[1] || '',
+                        관할: cells[2] || '', 부과년월: cells[3] || '', checked: c.checked};
+            })""")
+
+    def open_target_search(self, name: str, rrn: str, wait_captcha):
+        """발급신청 페이지 -> 납세자(위임자) 지정 -> 발급대상 조회 팝업 열기(방지문자는 사용자) -> 전국 선택"""
+        page = self.page
+        self.log("4단계: 과세증명서 발급신청 페이지 이동")
+        page.goto(WETAX_CERT_APPLY, wait_until="domcontentloaded")
+        page.wait_for_timeout(800)
+        self.close_popups()
+        self.check_stop()
+
+        self.log("납세자 조회 (위임자 목록)")
+        page.click("#btnDlgpLst")
+        fr = page.frame_locator("iframe[name=cmnPopup_dlgp]")
+        fr.locator("#condDlgpNm").wait_for(state="visible", timeout=15000)
+        fr.locator("#condDlgpNm").fill(name)
+        d1, d2 = rrn.split("-")
+        fr.locator("#condDlgpNoEnc1").fill(d1)
+        fr.locator("#condDlgpNoEnc2").fill(d2)
+        fr.locator("#btnDlgpSearch").click()
+        radio = fr.locator("input[name=rdo_tbl_listDlgpUser]")
+        try:
+            radio.first.wait_for(state="attached", timeout=15000)
+        except Exception:
+            raise RuntimeError("위임자 목록에서 해당 납세자를 찾지 못했습니다. (위임 등록/동의 상태 확인)")
+        radio.first.evaluate("el => el.click()")
+        fr.locator("#btnDlgpSelect").click()
+        page.wait_for_timeout(1000)
+        self.check_stop()
+
+        self.log("발급대상 조회")
+        page.click("#btnTxtDtcn")
+        page.wait_for_timeout(1000)
+        ctpv = page.locator("#ctpv")
+        if not ctpv.is_visible():
+            self.log("자동입력 방지문자를 브라우저에서 직접 입력해 주세요.")
+            wait_captcha()
+            for _ in range(600):   # 최대 5분
+                self.check_stop()
+                if ctpv.is_visible():
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("발급대상 조회 팝업이 열리지 않았습니다.")
+
+        self.log("관할자치단체: 전국 / 세목: 전체")
+        page.select_option("#ctpv", "99999")
+        page.wait_for_timeout(800)
+        page.evaluate("""() => {
+            const all = document.querySelector('#ms-selectall');
+            if (all && !all.checked) all.click();
+        }""")
+
+    def search_year(self, year: int):
+        """팝업에서 단일 연도(y~y)로 검색 후 결과 행 반환"""
+        self.check_stop()
+        self._set_search_year(year)
+        self.page.click("#btnSearchTxtDtcn")
+        self.page.wait_for_timeout(2500)
+        rows = self._read_search_rows()
+        self.log(f"{year}년 조회 결과 {len(rows)}건")
+        return rows
+
+    def collect_tax_items(self, years):
+        """연도별로 각각 검색해 항목 목록을 모은다. 팝업은 열어 둔 채로 둔다."""
+        items = []
+        for y in years:
+            for r in self.search_year(y):
+                r["year"] = y
+                items.append(r)
+        return items
+
+    def issue_selected(self, selected):
+        """선택 항목만 체크 -> 확인 -> 출력옵션 -> 제출"""
+        page = self.page
+        by_year = {}
+        for it in selected:
+            by_year.setdefault(it["year"], set()).add(it["key"])
+
+        for y, keys in sorted(by_year.items()):
+            rows = self.search_year(y)
+            for r in rows:
+                want = r["key"] in keys
+                if want != r["checked"]:
+                    page.evaluate("(i) => document.querySelectorAll('input[name=chkItem]')[i].click()", r["idx"])
+            page.wait_for_timeout(300)
+            self.log(f"{y}년 {len(keys)}건 체크")
+
+        self.check_stop()
+        page.click("#btnConfirm")
+        page.wait_for_timeout(1500)
+
+        page.evaluate("""() => {
+            for (const id of ['txtObrgMarkYn', 'txtObrgMarkYn2']) {
+                const c = document.getElementById(id);
+                if (c && !c.checked) c.click();
+            }
+        }""")
+        self.check_stop()
+
+        self.log("제출")
+        self.last_dialog = None
+        page.click("#btnTxtCtfdIssu")
+        try:
+            page.wait_for_url(lambda u: "G010401M91" in u, timeout=30000)
+        except Exception:
+            msg = self.last_dialog or "신청내역 화면으로 이동하지 않았습니다."
+            raise RuntimeError(f"제출 실패: {msg}")
+        self.log("발급 신청 완료 (문서발급 신청내역)")
+
+    def print_certificate(self, name: str) -> Path:
+        """문서발급 신청내역 첫 행(방금 신청한 건)의 출력 -> ezPDF 뷰어 팝업 -> PDF 저장"""
+        page = self.page
+        if "G010401M91" not in page.url:
+            page.goto(WETAX_CERT_LIST, wait_until="domcontentloaded")
+            page.wait_for_timeout(800)
+        row = page.locator("table tbody tr", has_text=name).first
+        row.wait_for(state="visible", timeout=15000)
+        self.log(f"출력: {name} 건 (PDF 뷰어 열기)")
+
+        # 팝업 차단 대비: window.open 호출 URL도 기록해 둔다
+        page.evaluate("""() => {
+            window.__opened = [];
+            const oo = window.open;
+            window.open = function(u, n, f) { window.__opened.push(String(u)); return oo.apply(window, arguments); };
+        }""")
+        popup = None
+        try:
+            with page.expect_popup(timeout=15000) as pi:
+                row.locator("button", has_text="출력").click()
+            popup = pi.value
+        except Exception:
+            urls = page.evaluate("() => window.__opened || []")
+            if not urls:
+                raise RuntimeError("출력 창이 열리지 않았습니다.")
+            popup = self.ctx.new_page()
+            popup.goto(urls[-1], wait_until="domcontentloaded")
+        popup.on("dialog", self._on_dialog)
+        self.check_stop()
+
+        # 뷰어 iframe(viewer.jsp) 안의 pdf.js 에서 PDF 원본 추출
+        self.log("PDF 로딩 대기")
+        viewer = None
+        for _ in range(120):  # 최대 60초
+            self.check_stop()
+            for fr in popup.frames:
+                if "viewer.jsp" in fr.url:
+                    viewer = fr
+                    break
+            if viewer is not None:
+                try:
+                    ready = viewer.evaluate(
+                        "() => !!(window.PDFViewerApplication && window.PDFViewerApplication.pdfDocument)")
+                    if ready:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("PDF 뷰어를 읽지 못했습니다.")
+
+        b64 = viewer.evaluate("""async () => {
+            const d = await window.PDFViewerApplication.pdfDocument.getData();
+            let s = '';
+            for (let i = 0; i < d.length; i += 0x8000)
+                s += String.fromCharCode.apply(null, d.subarray(i, i + 0x8000));
+            return btoa(s);
+        }""")
+        data = base64.b64decode(b64)
+        if not data.startswith(b"%PDF-"):
+            raise RuntimeError("PDF 데이터가 올바르지 않습니다.")
+
+        OUT_DIR.mkdir(exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out = OUT_DIR / f"지방세과세증명서_{name}_{stamp}.pdf"
+        out.write_bytes(data)
+        self.log(f"PDF 저장: {out}")
+        try:
+            popup.close()
+        except Exception:
+            pass
+        return out
+
+
+# ----------------------------------------------------------------------------
+# GUI
+# ----------------------------------------------------------------------------
+class App(tk.Tk):
+    def __init__(self):
+        try:  # 고해상도 화면에서 흐릿함/IME 글자 크기 튐 방지
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+        super().__init__()
+        self.title("위택스 위임자 등록 자동화")
+        self.ui_font = ("맑은 고딕", 10)
+        self.option_add("*Font", self.ui_font)
+        style = ttk.Style(self)
+        for cls in ("TLabel", "TButton", "TCheckbutton", "TEntry", "TSpinbox"):
+            style.configure(cls, font=self.ui_font)
+        self.geometry("640x580")
+        self.resizable(False, False)
+        self.cfg = load_config()
+        self._build()
+
+    def _build(self):
+        frm = ttk.Frame(self, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="이름").grid(row=0, column=0, sticky="w", pady=4)
+        self.name_var = tk.StringVar()
+        tk.Entry(frm, textvariable=self.name_var, width=40, font=self.ui_font,
+                 relief="solid", bd=1).grid(row=0, column=1, sticky="w", ipady=2)
+
+        ttk.Label(frm, text="주민등록번호").grid(row=1, column=0, sticky="w", pady=4)
+        rrn_row = ttk.Frame(frm)
+        rrn_row.grid(row=1, column=1, sticky="w")
+        self.rrn1_var = tk.StringVar()
+        self.rrn2_var = tk.StringVar()
+        vcmd1 = (self.register(lambda v: v.isdigit() or v == "") , "%P")
+        self.rrn1 = tk.Entry(rrn_row, textvariable=self.rrn1_var, width=8, font=self.ui_font,
+                             relief="solid", bd=1, validate="key", validatecommand=vcmd1, justify="center")
+        self.rrn1.pack(side="left", ipady=2)
+        ttk.Label(rrn_row, text=" - ").pack(side="left")
+        self.rrn2 = tk.Entry(rrn_row, textvariable=self.rrn2_var, width=9, font=self.ui_font,
+                             relief="solid", bd=1, validate="key", validatecommand=vcmd1, justify="center")
+        self.rrn2.pack(side="left", ipady=2)
+        self.rrn1_var.trace_add("write", self._on_rrn1_change)
+        self.rrn2_var.trace_add("write", self._on_rrn2_change)
+        self.rrn2.bind("<BackSpace>", self._on_rrn2_backspace)
+
+        ttk.Label(frm, text="과세연도").grid(row=2, column=0, sticky="w", pady=4)
+        yr_row = ttk.Frame(frm)
+        yr_row.grid(row=2, column=1, sticky="w")
+        this_year = datetime.now().year
+        self.year1_var = tk.StringVar(value=str(self.cfg.get("year1", this_year)))
+        self.year2_var = tk.StringVar(value=str(self.cfg.get("year2", this_year)))
+        vcmd_y = (self.register(lambda v: (v.isdigit() and len(v) <= 4) or v == ""), "%P")
+        tk.Entry(yr_row, textvariable=self.year1_var, width=6, font=self.ui_font, relief="solid", bd=1,
+                 justify="center", validate="key", validatecommand=vcmd_y).pack(side="left", ipady=2)
+        ttk.Label(yr_row, text=" ~ ").pack(side="left")
+        tk.Entry(yr_row, textvariable=self.year2_var, width=6, font=self.ui_font, relief="solid", bd=1,
+                 justify="center", validate="key", validatecommand=vcmd_y).pack(side="left", ipady=2)
+        ttk.Label(yr_row, text="  (연도별로 각각 조회 후 항목을 선택해 발급)").pack(side="left")
+
+        ttk.Label(frm, text="공동인증서 비밀번호").grid(row=3, column=0, sticky="w", pady=4)
+        self.pw_var = tk.StringVar()
+        ttk.Entry(frm, textvariable=self.pw_var, width=40, show="*").grid(row=3, column=1, sticky="w")
+
+        self.save_pw_var = tk.BooleanVar(value=bool(self.cfg.get("cert_password")))
+        ttk.Checkbutton(frm, text="인증서 비밀번호 저장 (암호화하여 config.json 에 저장)",
+                        variable=self.save_pw_var).grid(row=4, column=1, sticky="w", pady=2)
+
+        ttk.Label(frm, text="인증서 순번").grid(row=5, column=0, sticky="w", pady=4)
+        self.cert_idx_var = tk.StringVar(value=str(self.cfg.get("cert_index", 1)))
+        idx_row = ttk.Frame(frm)
+        idx_row.grid(row=5, column=1, sticky="w")
+        ttk.Spinbox(idx_row, from_=1, to=20, width=5, textvariable=self.cert_idx_var).pack(side="left")
+        ttk.Label(idx_row, text="  (인증서 창 목록에서 위에서 몇 번째인지, 기본 1)").pack(side="left")
+
+        if self.cfg.get("cert_password"):
+            try:
+                self.pw_var.set(_unprotect(self.cfg["cert_password"]))
+            except Exception:
+                pass
+
+        step_row = ttk.Frame(frm)
+        step_row.grid(row=6, column=1, sticky="w", pady=2)
+        self.do_delegate_var = tk.BooleanVar(value=True)
+        self.do_issue_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(step_row, text="위임자 등록", variable=self.do_delegate_var).pack(side="left")
+        ttk.Checkbutton(step_row, text="과세증명서 발급", variable=self.do_issue_var).pack(side="left", padx=8)
+
+        btn_row = ttk.Frame(frm)
+        btn_row.grid(row=7, column=1, sticky="e", pady=10)
+        self.run_btn = ttk.Button(btn_row, text="실행", command=self.on_run)
+        self.run_btn.pack(side="left", padx=4)
+        self.stop_btn = ttk.Button(btn_row, text="중지", command=self.on_stop, state="disabled")
+        self.stop_btn.pack(side="left")
+        self.stop_event = threading.Event()
+
+        ttk.Label(frm, text="진행 로그").grid(row=8, column=0, sticky="nw")
+        self.log_box = tk.Text(frm, height=14, width=64, state="disabled")
+        self.log_box.grid(row=8, column=1, sticky="w")
+
+    def _on_rrn1_change(self, *_):
+        v = self.rrn1_var.get()
+        if len(v) > 6:
+            self.rrn1_var.set(v[:6])
+            self.rrn2_var.set((v[6:] + self.rrn2_var.get())[:7])
+            self.rrn2.focus_set()
+            self.rrn2.icursor("end")
+        elif len(v) == 6:
+            self.rrn2.focus_set()
+            self.rrn2.icursor("end")
+
+    def _on_rrn2_change(self, *_):
+        v = self.rrn2_var.get()
+        if len(v) > 7:
+            self.rrn2_var.set(v[:7])
+
+    def _on_rrn2_backspace(self, event):
+        if not self.rrn2_var.get():
+            self.rrn1.focus_set()
+            self.rrn1.icursor("end")
+            return "break"
+
+    def log(self, msg: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        def _append():
+            self.log_box.configure(state="normal")
+            self.log_box.insert("end", f"[{ts}] {msg}\n")
+            self.log_box.see("end")
+            self.log_box.configure(state="disabled")
+        self.after(0, _append)
+
+    def on_run(self):
+        name = self.name_var.get().strip()
+        rrn = self.rrn1_var.get().strip() + self.rrn2_var.get().strip()
+        pw = self.pw_var.get()
+        if not name or not rrn or not pw:
+            messagebox.showwarning("입력 확인", "이름, 주민등록번호, 인증서 비밀번호를 모두 입력하세요.")
+            return
+        try:
+            rrn = normalize_rrn(rrn)
+        except ValueError as e:
+            messagebox.showwarning("입력 확인", str(e))
+            return
+
+        try:
+            cert_index = max(1, int(self.cert_idx_var.get()))
+        except ValueError:
+            cert_index = 1
+        self.cfg["cert_index"] = cert_index
+
+        try:
+            y1, y2 = int(self.year1_var.get()), int(self.year2_var.get())
+        except ValueError:
+            messagebox.showwarning("입력 확인", "과세연도를 4자리 숫자로 입력하세요.")
+            return
+        if y1 > y2:
+            y1, y2 = y2, y1
+        if y2 - y1 > 10:
+            messagebox.showwarning("입력 확인", "연도 범위는 최대 10년까지 지정하세요.")
+            return
+        self.years = list(range(y1, y2 + 1))
+        self.cfg["year1"], self.cfg["year2"] = y1, y2
+
+        # 비밀번호만 저장 (이름/주민번호는 저장하지 않음)
+        if self.save_pw_var.get():
+            self.cfg["cert_password"] = _protect(pw)
+        else:
+            self.cfg.pop("cert_password", None)
+        save_config(self.cfg)
+
+        self.stop_event.clear()
+        self.run_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        threading.Thread(target=self._worker, args=(name, rrn, pw, cert_index), daemon=True).start()
+
+    def _choose_items(self, items):
+        """워커 스레드에서 호출: 연도별 항목 선택창을 띄우고 사용자의 선택을 기다린다."""
+        done = threading.Event()
+        result = []
+
+        def build():
+            win = tk.Toplevel(self)
+            win.title("발급 항목 선택")
+            win.geometry("860x560")
+            win.grab_set()
+            ttk.Label(win, text="발급할 항목을 체크한 뒤 [선택 항목 발급]을 누르세요.").pack(anchor="w", padx=10, pady=6)
+
+            outer = ttk.Frame(win)
+            outer.pack(fill="both", expand=True, padx=10)
+            canvas = tk.Canvas(outer, highlightthickness=0)
+            sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+            inner = ttk.Frame(canvas)
+            inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+            canvas.create_window((0, 0), window=inner, anchor="nw")
+            canvas.configure(yscrollcommand=sb.set)
+            canvas.pack(side="left", fill="both", expand=True)
+            sb.pack(side="right", fill="y")
+            canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
+
+            vars_ = []
+            years = sorted({it["year"] for it in items})
+            for y in years:
+                yf = ttk.LabelFrame(inner, text=f"{y}년")
+                yf.pack(fill="x", pady=4, padx=2)
+                year_items = [it for it in items if it["year"] == y]
+                yvars = []
+                head = ttk.Frame(yf)
+                head.pack(fill="x")
+                all_var = tk.BooleanVar(value=True)
+
+                def toggle_all(v=all_var, lst=yvars):
+                    for bv in lst:
+                        bv.set(v.get())
+                ttk.Checkbutton(head, text="전체 선택", variable=all_var, command=toggle_all).pack(anchor="w", padx=6)
+                for it in year_items:
+                    bv = tk.BooleanVar(value=True)
+                    txt = f"{it['세목명']}  |  {it['과세대상']}  |  {it['관할']}  |  {it['부과년월']}"
+                    ttk.Checkbutton(yf, text=txt, variable=bv).pack(anchor="w", padx=18)
+                    yvars.append(bv)
+                    vars_.append((bv, it))
+
+            btns = ttk.Frame(win)
+            btns.pack(fill="x", pady=8, padx=10)
+
+            def ok():
+                result.extend(it for bv, it in vars_ if bv.get())
+                canvas.unbind_all("<MouseWheel>")
+                win.destroy()
+                done.set()
+
+            def cancel():
+                canvas.unbind_all("<MouseWheel>")
+                win.destroy()
+                done.set()
+            ttk.Button(btns, text="선택 항목 발급", command=ok).pack(side="right", padx=4)
+            ttk.Button(btns, text="취소", command=cancel).pack(side="right")
+            win.protocol("WM_DELETE_WINDOW", cancel)
+
+        self.after(0, build)
+        self.log("항목 선택 대기 중...")
+        while not done.is_set():
+            if self.stop_event.is_set():
+                return []
+            done.wait(0.2)
+        self.log(f"{len(result)}건 선택됨")
+        return result
+
+    def _ask_captcha(self):
+        self.after(0, lambda: messagebox.showinfo(
+            "자동입력 방지문자",
+            "브라우저에 자동입력 방지문자 창이 떠 있습니다.\n"
+            "문자를 입력하고 확인을 누르면 자동으로 이어서 진행됩니다."))
+
+    def on_stop(self):
+        self.stop_event.set()
+        self.log("중지 요청됨. 현재 단계가 끝나는 대로 멈춥니다.")
+        self.stop_btn.configure(state="disabled")
+
+    def _worker(self, name, rrn, pw, cert_index):
+        bot = None
+        try:
+            self.log("2단계: 엑셀 생성")
+            xlsx = make_delegate_excel(name, rrn)
+            self.log(f"생성됨: {xlsx}")
+
+            bot = WetaxBot(self.log, pw, cert_index, self.stop_event)
+            bot.start()
+
+            bot.login()
+            if self.do_delegate_var.get():
+                bot.register_delegate(xlsx)
+            else:
+                self.log("3단계(위임자 등록) 건너뜀")
+            pdf = None
+            if self.do_issue_var.get():
+                bot.open_target_search(name, rrn, self._ask_captcha)
+                items = bot.collect_tax_items(self.years)
+                if not items:
+                    raise RuntimeError("조회된 과세내역이 없습니다.")
+                selected = self._choose_items(items)
+                if not selected:
+                    raise StopRequested()
+                bot.issue_selected(selected)
+                pdf = bot.print_certificate(name)
+            self.log("완료. 브라우저는 확인 후 직접 닫으세요.")
+            msg = "절차가 끝났습니다."
+            if pdf:
+                msg += f"\n\nPDF 저장 위치:\n{pdf}"
+                try:
+                    os.startfile(pdf)
+                except Exception:
+                    pass
+            self.after(0, lambda: messagebox.showinfo("완료", msg))
+            # 브라우저를 열어둔 채 대기 (사용자가 창을 닫거나 중지를 누를 때까지)
+            try:
+                while bot.ctx.pages and not self.stop_event.is_set():
+                    time.sleep(0.5)
+            except Exception:
+                pass
+        except StopRequested:
+            self.log("중지되었습니다.")
+        except Exception as e:
+            self.log(f"오류: {e}")
+            self.after(0, lambda: messagebox.showerror("오류", str(e)))
+        finally:
+            if bot:
+                try:
+                    bot.close()
+                except Exception:
+                    pass
+            self.after(0, lambda: (self.run_btn.configure(state="normal"),
+                                   self.stop_btn.configure(state="disabled")))
+
+
+if __name__ == "__main__":
+    App().mainloop()

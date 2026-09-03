@@ -14,8 +14,6 @@ import base64
 import json
 import os
 import re
-import shutil
-import sys
 import threading
 import time
 import tkinter as tk
@@ -843,11 +841,18 @@ class App(tk.Tk):
 
             outer = ttk.Frame(panel)
             outer.pack(fill="both", expand=True)
-            canvas = tk.Canvas(outer, highlightthickness=0)
+            canvas = tk.Canvas(outer, highlightthickness=0, background="white")
             sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
-            inner = ttk.Frame(canvas)
-            inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-            canvas.create_window((0, 0), window=inner, anchor="nw")
+            inner = tk.Frame(canvas, background="white")
+            inner.bind(
+                "<Configure>",
+                lambda e: canvas.configure(scrollregion=canvas.bbox("all")),
+            )
+            inner_window = canvas.create_window((0, 0), window=inner, anchor="nw")
+            canvas.bind(
+                "<Configure>",
+                lambda e: canvas.itemconfigure(inner_window, width=e.width),
+            )
             canvas.configure(yscrollcommand=sb.set)
             canvas.pack(side="left", fill="both", expand=True)
             sb.pack(side="right", fill="y")
@@ -855,25 +860,101 @@ class App(tk.Tk):
 
             vars_ = []
             years = sorted({it["year"] for it in items})
+            column_specs = (
+                ("선택", 5, 0),
+                ("세목", 15, 0),
+                ("과세대상", 36, 1),
+                ("관할", 22, 0),
+                ("부과년월", 10, 0),
+            )
+
+            def table_cell(parent, text, row, column, *, heading=False, anchor="w"):
+                """테두리가 이어진 흰색 표 셀을 만든다."""
+                cell_width = column_specs[column][1] * 7
+                label = tk.Label(
+                    parent,
+                    text=text,
+                    background="white",
+                    foreground="#222222",
+                    font=self.ui_font,
+                    anchor=anchor,
+                    justify="left",
+                    width=column_specs[column][1],
+                    padx=7,
+                    pady=5,
+                    wraplength=max(1, cell_width - 14),
+                    borderwidth=1,
+                    relief="solid",
+                )
+                label.grid(row=row, column=column, sticky="nsew")
+                return label
+
             for y in years:
-                yf = ttk.LabelFrame(inner, text=f"{y}년")
-                yf.pack(fill="x", pady=4, padx=2)
+                yf = tk.Frame(inner, background="white")
+                yf.pack(fill="x", pady=(4, 8), padx=2)
                 year_items = [it for it in items if it["year"] == y]
                 yvars = []
-                head = ttk.Frame(yf)
-                head.pack(fill="x")
+                head = tk.Frame(yf, background="white")
+                head.pack(fill="x", pady=(0, 3))
+                tk.Label(
+                    head,
+                    text=f"{y}년",
+                    background="white",
+                    font=self.ui_font,
+                    anchor="w",
+                ).pack(side="left")
                 all_var = tk.BooleanVar(value=False)
 
                 def toggle_all(v=all_var, lst=yvars):
                     for bv in lst:
                         bv.set(v.get())
-                ttk.Checkbutton(head, text="전체 선택", variable=all_var, command=toggle_all).pack(anchor="w", padx=6)
+
+                tk.Checkbutton(
+                    head,
+                    text="전체 선택",
+                    variable=all_var,
+                    command=toggle_all,
+                    background="white",
+                    activebackground="white",
+                    selectcolor="white",
+                    highlightthickness=0,
+                    font=self.ui_font,
+                ).pack(side="right", padx=4)
+
+                table = tk.Frame(yf, background="white")
+                table.pack(fill="x")
+                for col, (title, width, weight) in enumerate(column_specs):
+                    table.grid_columnconfigure(col, minsize=width * 7, weight=weight)
+                    table_cell(
+                        table,
+                        title,
+                        0,
+                        col,
+                        heading=True,
+                        anchor="center",
+                    )
+
                 for it in year_items:
                     # 조회 결과는 확인용으로 먼저 보여 주고, 사용자가 직접 고른
                     # 항목만 발급하도록 모든 항목을 미선택 상태로 시작한다.
                     bv = tk.BooleanVar(value=False)
-                    txt = f"{it['세목명']}  |  {it['과세대상']}  |  {it['관할']}  |  {it['부과년월']}"
-                    ttk.Checkbutton(yf, text=txt, variable=bv).pack(anchor="w", padx=18)
+                    row = len(yvars) + 1
+                    check_cell = tk.Frame(
+                        table, background="white", borderwidth=1, relief="solid"
+                    )
+                    check_cell.grid(row=row, column=0, sticky="nsew")
+                    tk.Checkbutton(
+                        check_cell,
+                        variable=bv,
+                        background="white",
+                        activebackground="white",
+                        selectcolor="white",
+                        highlightthickness=0,
+                    ).pack(expand=True)
+                    table_cell(table, it["세목명"], row, 1)
+                    table_cell(table, it["과세대상"], row, 2)
+                    table_cell(table, it["관할"], row, 3)
+                    table_cell(table, it["부과년월"], row, 4, anchor="center")
                     yvars.append(bv)
                     vars_.append((bv, it))
 
@@ -967,8 +1048,12 @@ class App(tk.Tk):
         except StopRequested:
             self.log("중지되었습니다.")
         except Exception as e:
-            self.log(f"오류: {e}")
-            self.after(0, lambda: messagebox.showerror("오류", str(e)))
+            error_message = str(e)
+            self.log(f"오류: {error_message}")
+            self.after(
+                0,
+                lambda msg=error_message: messagebox.showerror("오류", msg),
+            )
         finally:
             if bot:
                 try:

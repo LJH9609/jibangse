@@ -14,6 +14,7 @@ import base64
 import json
 import os
 import re
+import sys
 import threading
 import time
 import tkinter as tk
@@ -23,7 +24,7 @@ from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 TEMPLATE_XLSX = BASE_DIR / "위임자등록서식.xlsx"
 OUT_DIR = BASE_DIR / "output"
 CONFIG_PATH = BASE_DIR / "config.json"

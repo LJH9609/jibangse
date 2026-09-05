@@ -147,6 +147,8 @@ class WetaxBot:
         self.ctx = None
         self.page = None
         self.last_dialog = None
+        self.application_ids_before = None
+        self.submitted_request_id = None
 
     # -- 공통 ---------------------------------------------------------------
     def start(self):
@@ -385,9 +387,14 @@ class WetaxBot:
         """발급대상 조회 팝업의 결과 행 읽기: [{key, 세목명, 과세대상, 관할, 부과년월, checked}]"""
         return self.page.evaluate("""() =>
             Array.from(document.querySelectorAll('input[name=chkItem]')).map((c, i) => {
-                const cells = Array.from(c.closest('tr').cells).slice(1)
+                const row = c.closest('tr');
+                const data = window.jQuery ? window.jQuery(row).data('rowData') : null;
+                if (row.closest('#popTxtDtcn') && !data?.txpmNo)
+                    throw new Error('과세내역의 고유 납세번호를 확인할 수 없습니다.');
+                const cells = Array.from(row.cells).slice(1)
                     .map(td => td.textContent.trim().replace(/\\s+/g, ' '));
-                return {idx: i, key: cells.join('|'), 세목명: cells[0] || '', 과세대상: cells[1] || '',
+                const key = data?.txpmNo ? 'txpm:' + String(data.txpmNo) : cells.join('|');
+                return {idx: i, key, 세목명: cells[0] || '', 과세대상: cells[1] || '',
                         관할: cells[2] || '', 부과년월: cells[3] || '', checked: c.checked};
             })""")
 
@@ -507,19 +514,47 @@ class WetaxBot:
     def issue_selected(self, selected):
         """선택 항목만 체크 -> 확인 -> 출력옵션 -> 제출"""
         page = self.page
+        self.application_ids_before = None
+        self.submitted_request_id = None
+        if not selected:
+            raise RuntimeError("선택한 발급 항목이 없습니다.")
         by_year = {}
         for it in selected:
-            by_year.setdefault(it["year"], set()).add(it["key"])
+            keys = by_year.setdefault(it["year"], set())
+            if not it["key"] or it["key"] in keys:
+                raise RuntimeError("동일한 표시 내용의 항목을 구분할 수 없어 발급을 중단했습니다.")
+            keys.add(it["key"])
 
         for y, keys in sorted(by_year.items()):
+            self.check_stop()
             rows = self.search_year(y)
+            row_keys = [r["key"] for r in rows]
+            if len(row_keys) != len(set(row_keys)):
+                raise RuntimeError(f"{y}년 조회 결과에 중복 항목이 있어 발급을 중단했습니다.")
+            if not keys.issubset(row_keys):
+                raise RuntimeError(f"{y}년 선택 항목이 재조회 결과에서 누락됐습니다. 다시 조회해 주세요.")
             for r in rows:
+                self.check_stop()
                 want = r["key"] in keys
                 if want != r["checked"]:
                     page.evaluate("(i) => document.querySelectorAll('input[name=chkItem]')[i].click()", r["idx"])
             page.wait_for_timeout(300)
+            verified = self._read_search_rows()
+            if ([r["key"] for r in verified] != row_keys
+                    or {r["key"] for r in verified if r["checked"]} != keys):
+                raise RuntimeError(f"{y}년 실제 체크 결과가 선택 항목과 달라 발급을 중단했습니다.")
             self.log(f"{y}년 {len(keys)}건 체크")
 
+        self.check_stop()
+        # 제출 전에 기존 신청번호를 확보한다. 신청 화면은 그대로 유지한다.
+        history_page = self.ctx.new_page()
+        try:
+            history_page.goto(WETAX_CERT_LIST, wait_until="domcontentloaded")
+            self.application_ids_before = {
+                r["request_id"] for r in self._wait_application_rows(history_page)
+            }
+        finally:
+            history_page.close()
         self.check_stop()
         page.click("#btnConfirm")
         page.wait_for_timeout(1500)
@@ -542,15 +577,120 @@ class WetaxBot:
             raise RuntimeError(f"제출 실패: {msg}")
         self.log("발급 신청 완료 (문서발급 신청내역)")
 
+    def _wait_application_rows(self, page):
+        # 첫 table은 숨은 안내 표일 수 있다. 실제 내역의 행 데이터가 준비될 때까지 기다린다.
+        for attempt in range(30):
+            self.check_stop()
+            try:
+                return self._read_application_rows(page)
+            except RuntimeError:
+                if attempt == 29:
+                    raise
+            page.wait_for_timeout(500)
+
+    def _read_application_rows(self, page):
+        """실제 위택스 행 데이터의 민원 ID로 신청내역을 식별한다."""
+        result = page.evaluate("""() => {
+            const clean = s => s.replace(/\\s+/g, '');
+            const liveTable = document.querySelector('#tblListIssuDtcnInq');
+            if (liveTable && liveTable.getClientRects().length) {
+                const rows = [];
+                let empty = false, invalid = false;
+                for (const row of liveTable.querySelectorAll('tbody tr')) {
+                    row.removeAttribute('data-wetax-verified-request-id');
+                    if (!row.getClientRects().length) continue;
+                    const data = window.jQuery ? window.jQuery(row).data('rowData') : null;
+                    if (!data) {
+                        if (clean(row.textContent) === '발급내역이존재하지않습니다.') empty = true;
+                        else invalid = true;
+                        continue;
+                    }
+                    const request_id = String(data.cvlcptId || '').trim();
+                    if (!request_id) { invalid = true; continue; }
+                    // 표시 순서가 바뀌어도 검증한 민원 ID의 행만 선택한다.
+                    row.setAttribute('data-wetax-verified-request-id', request_id);
+                    rows.push({request_id, source: 'wetax',
+                        cells: Array.from(row.cells).map(c => c.textContent.trim())});
+                }
+                return {supported: true, rows, empty, invalid};
+            }
+            const labels = new Set(['신청번호', '접수번호', '발급신청번호', '민원접수번호']);
+            const rows = [];
+            let supported = false;
+            let empty = false;
+            let invalid = false;
+            for (const table of document.querySelectorAll('table')) {
+                if (!table.getClientRects().length) continue;
+                const header = table.querySelector('thead tr') || table.querySelector('tr');
+                if (!header) continue;
+                const headers = Array.from(header.cells);
+                const col = headers.findIndex(c => labels.has(clean(c.textContent)));
+                if (col < 0) continue;
+                supported = true;
+                for (const row of table.querySelectorAll('tbody tr')) {
+                    if (!row.getClientRects().length || row === header) continue;
+                    const cells = Array.from(row.cells);
+                    if (cells.length !== headers.length || cells.some(c => c.colSpan !== 1)) {
+                        if (/조회.*없|신청.*없|내역.*없|데이터.*없/.test(clean(row.textContent))) empty = true;
+                        else invalid = true;
+                        continue;
+                    }
+                    const request_id = clean(cells[col].textContent);
+                    if (!request_id || request_id === '-') { invalid = true; continue; }
+                    rows.push({request_id,
+                        cells: cells.map(c => c.textContent.trim())});
+                }
+            }
+            return {supported, rows, empty, invalid};
+        }""")
+        if not result["supported"]:
+            raise RuntimeError("신청내역의 신청번호 열을 확인할 수 없습니다. 위택스 화면에서 직접 확인해 주세요.")
+        if result["invalid"] or (not result["rows"] and not result["empty"]):
+            raise RuntimeError("신청내역 로딩 완료와 신청번호를 확인할 수 없습니다. 화면을 확인한 뒤 다시 진행해 주세요.")
+        rows = result["rows"]
+        ids = [r["request_id"] for r in rows]
+        if len(ids) != len(set(ids)):
+            raise RuntimeError("신청번호가 중복되어 출력 대상을 구분할 수 없습니다.")
+        return rows
+
+    def _find_submitted_row(self, name):
+        if self.application_ids_before is None:
+            raise RuntimeError("제출 전 신청내역이 없어 새 신청을 확인할 수 없습니다.")
+        self._wait_application_rows(self.page)
+        for _ in range(30):
+            self.check_stop()
+            rows = self._read_application_rows(self.page)
+            new_rows = [r for r in rows
+                        if r["request_id"] not in self.application_ids_before
+                        and name in r["cells"]]
+            if len(new_rows) > 1:
+                raise RuntimeError("동일 납세자의 새 신청이 여러 건입니다. 신청내역에서 직접 확인해 주세요.")
+            if new_rows:
+                self.submitted_request_id = new_rows[0]["request_id"]
+                if new_rows[0].get("source") == "wetax":
+                    row = self.page.locator(
+                        '#tblListIssuDtcnInq tbody tr[data-wetax-verified-request-id='
+                        + json.dumps(self.submitted_request_id) + ']')
+                else:
+                    pattern = re.compile(r"^\s*" + r"\s*".join(
+                        re.escape(c) for c in self.submitted_request_id) + r"\s*$")
+                    row = self.page.locator("table tbody tr").filter(
+                        has=self.page.locator("td", has_text=pattern))
+                if row.count() != 1:
+                    raise RuntimeError("신청번호에 해당하는 출력 행을 하나로 확인할 수 없습니다.")
+                return row
+            self.page.wait_for_timeout(500)
+        raise RuntimeError("신청은 제출됐지만 새 신청번호를 확인하지 못했습니다. 재신청 전에 신청내역을 확인해 주세요.")
+
     def print_certificate(self, name: str) -> Path:
-        """문서발급 신청내역 첫 행(방금 신청한 건)의 출력 -> ezPDF 뷰어 팝업 -> PDF 저장"""
+        """제출 전후 신청번호를 대조한 새 신청의 PDF만 저장한다."""
         page = self.page
         if "G010401M91" not in page.url:
             page.goto(WETAX_CERT_LIST, wait_until="domcontentloaded")
             page.wait_for_timeout(800)
-        row = page.locator("table tbody tr", has_text=name).first
+        row = self._find_submitted_row(name)
         row.wait_for(state="visible", timeout=15000)
-        self.log(f"출력: {name} 건 (PDF 뷰어 열기)")
+        self.log(f"출력: 신청번호 {self.submitted_request_id} (PDF 뷰어 열기)")
 
         # 팝업 차단 대비: window.open 호출 URL도 기록해 둔다
         page.evaluate("""() => {
@@ -589,7 +729,8 @@ class WetaxBot:
                         break
                 except Exception:
                     pass
-            time.sleep(0.5)
+            # Playwright 이벤트를 처리해야 새 팝업의 iframe 연결도 갱신된다.
+            popup.wait_for_timeout(500)
         else:
             raise RuntimeError("PDF 뷰어를 읽지 못했습니다.")
 

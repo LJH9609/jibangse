@@ -7,8 +7,13 @@
   2단계: 위임자등록서식.xlsx 에 이름/주민번호 입력 (나머지는 기본값)
   3단계: 위임 > 위임자 등록 > 세무사 > 서식 업로드 > 위임자 검증 > 동의 > 등록
 
-실행:  python wetax_gui.py
-필요:  pip install playwright pywin32 pywinauto  /  python -m playwright install chromium
+실행:  py -3.12 지방세.py
+       (paddlepaddle이 아직 Python 3.14용 배포가 없어, CAPTCHA 자동 풀이를
+        쓰려면 반드시 3.12로 실행해야 한다. CAPTCHA_SETUP.md 참고)
+필요:  py -3.12 -m pip install playwright pywin32 pywinauto
+       py -3.12 -m playwright install chromium
+       (CAPTCHA 자동 풀이: py -3.12 -m pip install paddleocr paddlepaddle pillow,
+        또는 requests + TWOCAPTCHA_API_KEY. 둘 다 없으면 기존처럼 수동 입력으로 폴백)
 """
 import base64
 import json
@@ -22,6 +27,8 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
+
+from wetax.captcha_browser import solve_and_fill_captcha
 
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -474,15 +481,27 @@ class WetaxBot:
         page.wait_for_timeout(1000)
         ctpv = page.locator("#ctpv")
         if not ctpv.is_visible():
-            self.log("자동입력 방지문자를 브라우저에서 직접 입력해 주세요.")
-            wait_captcha()
-            for _ in range(600):   # 최대 5분
-                self.check_stop()
-                if ctpv.is_visible():
-                    break
-                time.sleep(0.5)
-            else:
-                raise RuntimeError("발급대상 조회 팝업이 열리지 않았습니다.")
+            self.log("자동입력 방지문자 감지됨 - 자동 풀이를 시도합니다.")
+            solved = False
+            try:
+                solved = solve_and_fill_captcha(
+                    page, lambda: ctpv.is_visible(),
+                    log=self.log, check_stop=self.check_stop,
+                )
+            except StopRequested:
+                raise
+            except Exception as e:
+                self.log(f"CAPTCHA 자동 풀이 오류: {e}")
+            if not solved:
+                self.log("자동 풀이에 실패했습니다. 브라우저에서 직접 입력해 주세요.")
+                wait_captcha()
+                for _ in range(600):   # 최대 5분
+                    self.check_stop()
+                    if ctpv.is_visible():
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise RuntimeError("발급대상 조회 팝업이 열리지 않았습니다.")
 
         self.log("관할자치단체: 전국 / 세목: 전체")
         page.select_option("#ctpv", "99999")

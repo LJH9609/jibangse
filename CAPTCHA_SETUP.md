@@ -1,29 +1,72 @@
 # 위택스 자동입력 방지문자(CAPTCHA) 자동 풀이 설정
 
-"등기부등본 발급" 프로젝트(gov24/captcha.py)와 동일한 방식입니다:
+정부24 자동 발급 프로그램(`캡챠_자동입력_샘플/captcha.py`)과 같은 방식입니다:
 CAPTCHA 이미지를 자동으로 풀어주는 방법을 우선순위대로 시도하고, 모두
 실패하면(또는 아무 것도 설정하지 않았으면) 기존처럼 브라우저에서 직접
 입력하도록 안내합니다 — 자동화 실패가 곧 진행 불가로 이어지지 않습니다.
 
+## 위택스 CAPTCHA 실측 정보
+
+| 항목 | 값 |
+|---|---|
+| 이미지 | `img#captchaImage`, `/etq/captcha/image.do`, 200×60 PNG, **투명 배경** |
+| 입력칸 | `input#captchaAnswer` |
+| 새로고침 | `button#btnCaptchaRefresh` (src를 `image.do?<uxid>`로 바꾸고 입력칸을 비움) |
+| 정답 | **숫자 6자리** (굵은 검정 숫자 + 빨강/파랑 취소선) |
+| 오답 시 | 브라우저 alert `자동입력방지문자(이)가 올바르지 않습니다` 또는 레이어 `#divAlertPop` |
+
+주의: 이미지 주소를 다시 요청하면 서버가 **새 CAPTCHA를 발급**하므로 화면과
+어긋납니다. 프로그램은 화면에 그려진 요소를 스크린샷해서 풉니다.
+
+투명 배경 PNG를 그대로 RGB로 바꾸면 "검정 글자 + 검정 배경"이 되어 어떤
+OCR도 읽지 못합니다(이전 버전이 매번 실패한 원인). 지금은 흰 배경 위에
+합성한 뒤 풀이합니다.
+
 ## 지원 방법
 
-| 방법 | 설명 | 비용 | 정확도 |
-|------|------|------|--------|
-| **2CAPTCHA** | 온라인 API 서비스 | 유료(1000건 약 $1) | 매우 높음 |
-| **PaddleOCR** | 로컬 OCR 엔진 | 무료 | 중간 |
+| 방법 | 설명 | 비용 | 실측 정확도(위택스 8장) |
+|------|------|------|------|
+| **2CAPTCHA** | 온라인 API 서비스(사람이 풀어줌) | 유료(1000건 약 $1) | 매우 높음 |
+| **PaddleOCR** | 로컬 OCR(인식 전용 모듈 사용) | 무료 | 6/8 |
+| **ddddocr** | 로컬 경량 CAPTCHA OCR | 무료 | 6/8 (PaddleOCR과 보완, 합쳐서 7/8) |
 | (미설정) | 브라우저에서 직접 입력 | 무료 | - |
 
-## ⚠️ PaddleOCR을 쓰려면 Python 3.12로 실행해야 함
+기본값 `auto`는 2CAPTCHA(키가 있을 때) → PaddleOCR → ddddocr 순으로 시도하고,
+**숫자 6자리** 형식에 맞는 첫 답을 입력합니다. 틀리면 '새로고침' 후 재시도
+(최대 15회)하고, 그래도 안 되면 수동 입력 안내로 넘어갑니다.
 
-이 프로젝트는 `python`(Python 3.14)으로 실행해 왔지만, `paddlepaddle`은
-아직 Python 3.14용 배포판이 없습니다(2026-09 기준 `pip install paddlepaddle`이
-3.14에서 실패). PaddleOCR 자동 풀이를 쓰려면 이 컴퓨터에 함께 설치된
-**Python 3.12**(`py -3.12`)로 실행해야 합니다. 2CAPTCHA만 쓸 경우
-(`requests`만 필요) 이 문제가 없어 3.14에서도 그대로 동작합니다.
+## Python 3.12 자동 재실행
+
+`paddlepaddle`/`ddddocr`는 아직 Python 3.13/3.14용 배포판이 없어 로컬 OCR은
+3.12에서만 동작합니다. 그래서 프로그램은 시작할 때 자기 버전을 확인하고,
+3.12가 아니면 설치된 3.12(`py -3.12` 또는 표준 설치 경로)를 찾아 **같은 인자로
+자동으로 다시 실행**합니다(`wetax/python_launcher.py`). `python 지방세.py`,
+더블클릭, `py 지방세.py` 어느 쪽으로 띄워도 됩니다.
+
+- 3.12가 설치돼 있지 않으면 안내 문구를 남기고 현재 버전으로 계속 진행합니다
+  (자동 풀이만 꺼지고 수동 입력으로 동작). `py install 3.12` 후 다시 실행하세요.
+- 재실행을 막고 싶으면 `WETAX_NO_REEXEC=1`을 설정합니다.
+- 2CAPTCHA만 쓸 경우(`requests`만 필요)에는 어떤 버전에서도 동작합니다.
 
 ## 설치
 
-### 2CAPTCHA (권장, 어떤 Python 버전에서도 동작)
+### 로컬 OCR (무료 — Python 3.12)
+
+```powershell
+py -3.12 -m pip install playwright pywin32 pywinauto paddleocr paddlepaddle pillow numpy ddddocr
+py -3.12 -m playwright install chromium
+```
+
+PaddleOCR은 첫 실행 시 모델을 내려받느라 1~2분 걸릴 수 있습니다(이후에는
+캐시 사용). 프로그램은 로그인/위임 단계 동안 백그라운드에서 미리 초기화합니다.
+
+설치 확인(실제 위택스 이미지 6장으로 인식 테스트):
+
+```powershell
+py -3.12 -m pytest tests/test_captcha.py -q
+```
+
+### 2CAPTCHA (선택, 어떤 Python 버전에서도 동작)
 
 ```powershell
 pip install requests
@@ -32,44 +75,28 @@ pip install requests
 
 https://2captcha.com 에서 회원가입 후 Settings > API Key 에서 키를 확인합니다.
 
-### PaddleOCR (로컬, 무료 — Python 3.12 필요)
+## 환경변수
 
 ```powershell
-py -3.12 -m pip install playwright pywin32 pywinauto paddleocr paddlepaddle pillow
-py -3.12 -m playwright install chromium
-```
-
-첫 실행 시 모델을 내려받느라 1~2분 걸릴 수 있습니다. 이후 실행부터는
-캐시된 모델을 써서 몇 초 안에 초기화됩니다.
-
-## 사용
-
-기본값은 `auto`로, 2CAPTCHA가 설정돼 있으면 우선 사용하고 없으면
-PaddleOCR로 넘어가며, 둘 다 없으면 기존처럼 사용자가 브라우저에서 직접
-입력하도록 안내합니다. 아무 것도 설치/설정하지 않아도 프로그램은 그대로
-동작합니다(자동 풀이만 건너뜁니다).
-
-```powershell
-# 방법을 강제로 고정하고 싶을 때
-$env:CAPTCHA_METHOD = "twocaptcha"   # 또는 "paddleocr"
-
-# 풀이 제한시간 / 재시도 횟수 조정 (기본 20초, 3회)
-$env:CAPTCHA_TIMEOUT = "30"
-$env:CAPTCHA_RETRY = "5"
-
+$env:CAPTCHA_METHOD = "paddleocr"      # twocaptcha | paddleocr | ddddocr | auto(기본)
+$env:CAPTCHA_TIMEOUT = "30"            # 2CAPTCHA 제한시간(초, 기본 20)
+$env:CAPTCHA_RETRY = "5"               # 2CAPTCHA 업로드 재시도(기본 3)
+$env:CAPTCHA_ANSWER_LENGTH = "6"       # 정답 자릿수(기본 6, 0이면 4~8자리 허용)
+$env:CAPTCHA_DIGITS_ONLY = "1"         # 숫자만 정답으로 인정(기본 1)
+$env:CAPTCHA_DEBUG_DIR = "C:\tmp\logs" # 마지막 캡처 저장 폴더(기본 프로그램 폴더\logs)
 py -3.12 지방세.py
 ```
 
-## 동작 방식
+## 동작 방식 / 문제 해결
 
-`wetax/captcha_browser.py`가 화면에서 CAPTCHA 이미지를 찾아
-`wetax/captcha.py`(2CAPTCHA/PaddleOCR)로 풀이하고, 입력칸에 사람처럼
-한 글자씩 채운 뒤 [확인]을 누릅니다. 실패하면 '새로고침'을 눌러 새
-CAPTCHA를 받아 재시도합니다(최대 15회). 그래도 실패하면 기존 방식대로
-"브라우저에서 직접 입력해 주세요" 안내로 넘어갑니다.
+`wetax/captcha_browser.py`가 화면(메인 페이지와 iframe 모두)에서 CAPTCHA
+입력칸을 찾고, 이미지 요소를 스크린샷해 `wetax/captcha.py`로 풀이한 뒤
+입력칸에 한 글자씩 채우고 입력칸 근처의 [확인]을 누릅니다(없으면 Enter).
+오답 alert/레이어가 뜨면 즉시 닫고 '새로고침' 후 재시도합니다.
 
-위택스의 실제 CAPTCHA 마크업(고정 id 등)은 아직 확인되지 않았으므로,
-고정 선택자로 못 찾을 경우 '새로고침' 글자 주변 요소를 크기로 추정하는
-휴리스틱을 씁니다(gov24와 동일한 전략). 실제 화면에서 자동 인식이 잘 안
-되면 선택자 목록(`wetax/captcha_browser.py`의 `_IMAGE_SELECTORS`)을
-실측값으로 보완해야 할 수 있습니다.
+- 인식이 계속 실패하면 `logs/captcha_debug_last.png`를 열어 엉뚱한 요소를
+  캡처한 것은 아닌지 확인하세요.
+- 고정 id(`#captchaImage` 등)가 없는 화면에서는 '새로고침' 글자 주변 요소를
+  크기로 추정하는 휴리스틱을 씁니다. 실제 화면과 맞지 않으면
+  `wetax/captcha_browser.py`의 `_IMAGE_SELECTORS`/`_INPUT_SELECTORS`에 실측
+  선택자를 추가하세요.

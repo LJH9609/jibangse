@@ -5,3 +5,5 @@ output/
 # python
 __pycache__/
 *.pyc
+# CAPTCHA 디버그 캡처
+logs/

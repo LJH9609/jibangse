@@ -7,13 +7,14 @@
   2단계: 위임자등록서식.xlsx 에 이름/주민번호 입력 (나머지는 기본값)
   3단계: 위임 > 위임자 등록 > 세무사 > 서식 업로드 > 위임자 검증 > 동의 > 등록
 
-실행:  py -3.12 지방세.py
-       (paddlepaddle이 아직 Python 3.14용 배포가 없어, CAPTCHA 자동 풀이를
-        쓰려면 반드시 3.12로 실행해야 한다. CAPTCHA_SETUP.md 참고)
+실행:  python 지방세.py  (또는 더블클릭)
+       어떤 Python으로 띄우든 설치된 3.12를 찾아 자동으로 3.12로 다시 실행한다
+       (paddlepaddle이 아직 Python 3.14용 배포가 없어 CAPTCHA 자동 풀이는 3.12에서만
+        동작한다. 3.12가 없으면 현재 버전으로 진행하고 자동 풀이만 꺼진다. CAPTCHA_SETUP.md 참고)
 필요:  py -3.12 -m pip install playwright pywin32 pywinauto
        py -3.12 -m playwright install chromium
-       (CAPTCHA 자동 풀이: py -3.12 -m pip install paddleocr paddlepaddle pillow,
-        또는 requests + TWOCAPTCHA_API_KEY. 둘 다 없으면 기존처럼 수동 입력으로 폴백)
+       (CAPTCHA 자동 풀이: py -3.12 -m pip install paddleocr paddlepaddle pillow numpy ddddocr,
+        또는 requests + TWOCAPTCHA_API_KEY. 아무 것도 없으면 기존처럼 수동 입력으로 폴백)
 """
 import base64
 import json
@@ -28,10 +29,17 @@ from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
+# 3.12가 아닌 Python으로 실행됐으면 여기서 3.12로 다시 실행하고 끝난다(EXE는 해당 없음).
+from wetax.python_launcher import reexec_if_needed
+reexec_if_needed(__file__)
+
+from wetax.captcha import warm_up_solver
 from wetax.captcha_browser import solve_and_fill_captcha
 
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+# CAPTCHA 풀이에 쓴 마지막 캡처 이미지는 logs/captcha_debug_last.png 에 남는다
+os.environ.setdefault("CAPTCHA_DEBUG_DIR", str(BASE_DIR / "logs"))
 TEMPLATE_XLSX = BASE_DIR / "위임자등록서식.xlsx"
 OUT_DIR = BASE_DIR / "output"
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -1173,6 +1181,9 @@ class App(tk.Tk):
             self.log(f"생성됨: {xlsx}")
 
             bot = WetaxBot(self.log, pw, cert_index, self.stop_event)
+            if self.do_issue_var.get():
+                # OCR 모델 초기화가 느리므로 로그인/위임 단계 동안 백그라운드에서 미리 준비한다
+                threading.Thread(target=warm_up_solver, daemon=True).start()
             bot.start()
 
             bot.login()

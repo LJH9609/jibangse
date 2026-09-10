@@ -1,35 +1,67 @@
 # -*- coding: utf-8 -*-
 """위택스 화면의 자동입력 방지문자(CAPTCHA)를 Playwright로 자동 처리한다.
 
-"등기부등본 발급" 프로젝트(gov24/login.py)에서 쓰던 접근을 그대로 따른다:
+흐름(정부24 자동 발급 프로그램의 방식을 그대로 따른다):
   1. CAPTCHA 이미지를 화면에서 찾아 bytes로 뽑아낸다
-     (선택자로 못 찾으면 '새로고침' 글자 주변 요소를 크기로 추정한다)
-  2. captcha.CaptchaSolver 로 이미지를 문자열로 풀이한다(2CAPTCHA/PaddleOCR)
-  3. 입력칸을 찾아 사람처럼(한 글자씩, blur 포함) 채운다
+  2. captcha.CaptchaSolver 로 이미지를 문자열로 풀이한다(2CAPTCHA/PaddleOCR/ddddocr)
+  3. 입력칸을 찾아 사람처럼(한 글자씩) 채운다
   4. [확인] 버튼을 눌러 검증을 트리거한다
   5. 실패하면 '새로고침'을 누르고 처음부터 다시 시도한다(성공하거나 최대
      횟수에 도달할 때까지)
 
-위택스의 실제 CAPTCHA 마크업(고정 id 등)은 확인되지 않았으므로, gov24와
-동일하게 "고정 선택자 우선 + 텍스트/크기 휴리스틱 폴백" 전략을 쓴다.
-selenium이 아닌 Playwright API로 동일한 전략을 구현한다.
-"""
-import logging
-import base64
-from typing import Callable, Optional
+위택스 CAPTCHA 마크업(실측, /etq/etp/epi/E070101M01.do 등 공통 컴포넌트):
 
-from .captcha import CaptchaSolver
+    <div class="captcha-area">
+      <div class="top">
+        <div class="img-area"><img id="captchaImage" src="/etq/captcha/image.do"></div>
+        <div class="btn-area">
+          <button id="btnCaptchaRefresh">새로고침</button>
+          <button id="btnCaptchaVoice">음성듣기</button>
+        </div>
+      </div>
+      <input id="captchaAnswer" type="text">
+    </div>
+
+  - 정답은 숫자 6자리. 새로고침은 img src를 `/etq/captcha/image.do?<uxid>`로 바꾸고
+    입력칸을 비운다.
+  - **이미지 src를 다시 내려받으면 안 된다.** /etq/captcha/image.do 는 요청할 때마다
+    새 CAPTCHA를 만들어 세션에 저장하므로, 화면에 보이는 것과 다른 문제를 풀게 된다.
+    화면에 그려진 요소를 그대로 스크린샷해서 푼다.
+  - 틀리면 cfAlert -> 브라우저 기본 alert("자동입력방지문자(이)가 올바르지 않습니다")
+    또는 레이어 팝업(#divAlertPop)이 뜬다.
+
+고정 id로 못 찾는 화면(팝업/iframe 등)을 위해 '새로고침' 글자 주변 요소를 크기로
+추정하는 휴리스틱을 폴백으로 둔다.
+"""
+import base64
+import logging
+from typing import Callable, List, Optional
+
+from .captcha import get_solver, is_valid_answer, python_version_hint
 
 logger = logging.getLogger(__name__)
 
 _MARK_ATTR = "data-wetax-captcha-target"
 
+# 실측 위택스 선택자를 앞에, 일반적인 패턴을 뒤에 둔다.
 _IMAGE_SELECTORS = [
+    '#captchaImage', '.captcha-area .img-area img', '.captcha-area img',
     'img[src*="captcha" i]', 'img[id*="captcha" i]', 'img[class*="captcha" i]',
     'canvas[id*="captcha" i]', 'canvas[class*="captcha" i]',
     '#imgCaptcha', '.captcha-image', 'img[alt*="captcha" i]',
     'img[id*="rand" i]', 'canvas[id*="rand" i]',
 ]
+_INPUT_SELECTORS = [
+    '#captchaAnswer', '.captcha-area input[type="text"]', '.captcha-area input:not([type])',
+    'input[id*="captcha" i]', 'input[name*="captcha" i]', 'input[id*="userkey" i]',
+    'input[id*="antiInput" i]', 'input[id*="chkNum" i]', 'input[id*="authNum" i]',
+]
+_REFRESH_SELECTORS = [
+    '#btnCaptchaRefresh', '.captcha-area .btn-area button:has-text("새로고침")',
+    '.captcha-area button:has-text("새로고침")', '.captcha-area a:has-text("새로고침")',
+]
+
+_ALERT_KEYWORDS = ("올바르지", "일치하지", "틀렸", "자동입력", "방지문자", "captcha")
 
 # 후보 element -> bounding rect (JS). '새로고침' 글자 바로 앞 형제 요소를
 # 최우선으로 보되, 없으면 폭 100~320 / 높이 35~100 범위의 leaf 요소를 찾는다.
@@ -116,18 +148,11 @@ _JS_MARK_INPUT = r"""
             node = node.parentElement;
         }
     }
-    const fallback = document.querySelector(
-        'input[id*="captcha" i], input[name*="captcha" i], input[id*="userkey" i], ' +
-        'input[id*="antiInput" i], input[id*="chkNum" i], input[id*="authNum" i]');
-    if (fallback && visible(fallback)) {
-        fallback.setAttribute(attr, '1');
-        return true;
-    }
     return false;
 }
 """
 
-_JS_CLICK_REFRESH = r"""
+_JS_CLICK_REFRESH_HEURISTIC = r"""
 () => {
     const all = Array.from(document.querySelectorAll('body *'));
     const leaves = all.filter(el => el.textContent && el.textContent.includes('새로고침') &&
@@ -146,44 +171,98 @@ _JS_CLICK_REFRESH = r"""
 }
 """
 
+# 입력칸(마킹된 요소)에서 조상 방향으로 올라가며 가장 가까운 [확인]/[조회]/[검색] 버튼을
+# 누른다. 새로고침/음성듣기 버튼은 제외한다. 조상에서 못 찾으면 화면에 보이는
+# 글자가 정확히 '확인'인 버튼을 마지막으로 시도한다.
 _JS_CLICK_CONFIRM = r"""
 () => {
-    const target = document.querySelector('[data-wetax-captcha-target]');
+    const attr = 'data-wetax-captcha-target';
+    const target = document.querySelector('[' + attr + ']');
+    const skip = /새로고침|음성|듣기|닫기|취소/;
+    const want = /^(확인|조회|검색|입력|확인하기|검증)$/;
+    const visible = el => el.offsetParent !== null;
+    const label = el => (el.textContent || el.value || '').replace(/\s+/g, '').trim();
+    const buttons = el => Array.from(el.querySelectorAll('button, a, input[type=button], input[type=submit]'));
     if (target) {
-        let sib = target.nextElementSibling;
-        let count = 0;
-        while (sib && count < 3) {
-            const text = (sib.textContent || sib.value || '').trim();
-            if (text.includes('확인') && sib.offsetParent !== null) {
-                sib.click();
-                return true;
-            }
-            sib = sib.nextElementSibling;
-            count += 1;
+        let node = target.parentElement;
+        for (let depth = 0; depth < 6 && node && node !== document.body; depth++) {
+            const found = buttons(node).find(b => visible(b) && !skip.test(label(b)) && want.test(label(b)));
+            if (found) { found.click(); return 'ancestor'; }
+            node = node.parentElement;
         }
     }
-    const candidates = Array.from(
-        document.querySelectorAll('button, a, input[type=button], input[type=submit]'));
-    const btn = candidates.find(
-        b => (b.textContent || b.value || '').trim().includes('확인') && b.offsetParent !== null);
-    if (btn) {
-        btn.click();
-        return true;
+    const exact = buttons(document).find(b => visible(b) && label(b) === '확인');
+    if (exact) { exact.click(); return 'global'; }
+    return null;
+}
+"""
+
+# 위택스 레이어 알림(#divAlertPop 등)이 떠 있으면 문구를 읽고 [확인]으로 닫는다.
+_JS_DISMISS_ALERT_LAYER = r"""
+() => {
+    const visible = el => el.offsetParent !== null;
+    const layers = Array.from(document.querySelectorAll('#divAlertPop, .layer-info, .layer-alert, [role=alertdialog]'))
+        .filter(visible);
+    for (const layer of layers) {
+        const msg = (layer.querySelector('.msg') || layer).textContent.replace(/\s+/g, ' ').trim();
+        const btn = Array.from(layer.querySelectorAll('a, button')).find(b => visible(b) && /확인|닫기/.test(b.textContent));
+        if (btn) btn.click();
+        return msg;
     }
-    return false;
+    return null;
 }
 """
 
 
-def find_captcha_image(page) -> Optional[bytes]:
-    """현재 화면에서 CAPTCHA 이미지를 bytes로 뽑아낸다."""
-    for selector in _IMAGE_SELECTORS:
-        loc = page.locator(selector).first
+# ----------------------------------------------------------------------------
+# 탐색 범위(메인 프레임 + iframe)
+# ----------------------------------------------------------------------------
+def _scopes(page) -> List:
+    """CAPTCHA를 찾아볼 범위: 메인 페이지 먼저, 그다음 각 iframe."""
+    scopes = [page]
+    try:
+        main = page.main_frame
+        for frame in page.frames:
+            if frame is not main:
+                scopes.append(frame)
+    except Exception:
+        pass
+    return scopes
+
+
+def _first_visible(scope, selectors: List[str]):
+    for selector in selectors:
         try:
-            if loc.count() == 0 or not loc.is_visible():
-                continue
+            loc = scope.locator(selector).first
+            if loc.count() and loc.is_visible():
+                return loc
         except Exception:
             continue
+    return None
+
+
+def find_captcha_scope(page):
+    """CAPTCHA 입력칸이 보이는 페이지/프레임을 돌려준다. 못 찾으면 메인 페이지."""
+    for scope in _scopes(page):
+        if _first_visible(scope, _INPUT_SELECTORS) is not None:
+            return scope
+    for scope in _scopes(page):
+        if _first_visible(scope, _IMAGE_SELECTORS) is not None:
+            return scope
+    return page
+
+
+# ----------------------------------------------------------------------------
+# 이미지 / 입력칸 / 버튼
+# ----------------------------------------------------------------------------
+def find_captcha_image(scope) -> Optional[bytes]:
+    """현재 화면에서 CAPTCHA 이미지를 bytes로 뽑아낸다.
+
+    화면에 그려진 요소를 스크린샷하는 것이 원칙이다. src를 다시 요청하면 서버가
+    새 CAPTCHA를 발급해 화면과 어긋나므로 절대 내려받지 않는다(data: URI만 예외).
+    """
+    loc = _first_visible(scope, _IMAGE_SELECTORS)
+    if loc is not None:
         try:
             tag = (loc.evaluate("el => el.tagName") or "").lower()
         except Exception:
@@ -205,15 +284,12 @@ def find_captcha_image(page) -> Optional[bytes]:
                     return base64.b64decode(src.split(",", 1)[1])
                 except Exception:
                     pass
-            elif src.startswith("http"):
-                try:
-                    resp = page.context.request.get(src)
-                    if resp.ok:
-                        body = resp.body()
-                        if len(body) > 200:
-                            return body
-                except Exception:
-                    pass
+            try:
+                # 이미지가 아직 로딩 중이면 빈 화면을 찍게 되므로 완료를 잠깐 기다린다
+                loc.evaluate(
+                    "el => el.complete ? null : new Promise(r => { el.onload = el.onerror = r; setTimeout(r, 2000); })")
+            except Exception:
+                pass
         try:
             image_data = loc.screenshot()
             if image_data and len(image_data) > 200:
@@ -223,10 +299,11 @@ def find_captcha_image(page) -> Optional[bytes]:
             pass
 
     try:
-        rect = page.evaluate(_JS_FIND_IMAGE_RECT)
+        rect = scope.evaluate(_JS_FIND_IMAGE_RECT)
     except Exception:
         rect = None
     if rect:
+        page = getattr(scope, "page", None) or scope
         try:
             image_data = page.screenshot(clip={
                 "x": rect["x"], "y": rect["y"],
@@ -240,108 +317,223 @@ def find_captcha_image(page) -> Optional[bytes]:
     return None
 
 
-def find_captcha_input(page):
+def find_captcha_input(scope):
     """CAPTCHA 답을 입력할 칸을 찾아 Locator 로 반환. 못 찾으면 None."""
+    loc = _first_visible(scope, _INPUT_SELECTORS)
+    if loc is not None:
+        try:
+            scope.evaluate(
+                f"() => document.querySelectorAll('[{_MARK_ATTR}]').forEach(e => e.removeAttribute('{_MARK_ATTR}'))")
+            loc.evaluate(f"el => el.setAttribute('{_MARK_ATTR}', '1')")
+        except Exception:
+            pass
+        return loc
     try:
-        marked = page.evaluate(_JS_MARK_INPUT)
+        marked = scope.evaluate(_JS_MARK_INPUT)
     except Exception:
         marked = False
     if not marked:
         return None
-    loc = page.locator(f"[{_MARK_ATTR}]")
+    loc = scope.locator(f"[{_MARK_ATTR}]")
     if loc.count() == 0:
         return None
     return loc.first
 
 
-def click_captcha_refresh(page) -> bool:
+def _image_signature(scope) -> Optional[str]:
+    loc = _first_visible(scope, _IMAGE_SELECTORS)
+    if loc is None:
+        return None
     try:
-        return bool(page.evaluate(_JS_CLICK_REFRESH))
+        return loc.evaluate("el => el.tagName === 'IMG' ? (el.currentSrc || el.src || '') : null")
     except Exception:
+        return None
+
+
+def click_captcha_refresh(scope, wait_ms: int = 3000) -> bool:
+    """'새로고침'을 누르고 새 이미지가 뜰 때까지(가능하면) 기다린다."""
+    before = _image_signature(scope)
+    clicked = False
+    loc = _first_visible(scope, _REFRESH_SELECTORS)
+    if loc is not None:
+        try:
+            loc.evaluate("el => el.click()")
+            clicked = True
+        except Exception:
+            try:
+                loc.click()
+                clicked = True
+            except Exception:
+                pass
+    if not clicked:
+        try:
+            clicked = bool(scope.evaluate(_JS_CLICK_REFRESH_HEURISTIC))
+        except Exception:
+            clicked = False
+    if not clicked:
         return False
 
+    page = getattr(scope, "page", None) or scope
+    waited = 0
+    while waited < wait_ms:
+        page.wait_for_timeout(200)
+        waited += 200
+        after = _image_signature(scope)
+        if before is None or after is None or after != before:
+            break
+    # src가 바뀐 뒤 실제 그림이 내려오는 시간을 조금 더 준다
+    page.wait_for_timeout(500)
+    return True
 
-def click_captcha_confirm(page) -> bool:
+
+def click_captcha_confirm(scope, input_loc=None) -> bool:
+    """입력 옆 [확인]을 누른다. 버튼이 없으면 입력칸에서 Enter를 친다."""
     try:
-        return bool(page.evaluate(_JS_CLICK_CONFIRM))
+        how = scope.evaluate(_JS_CLICK_CONFIRM)
     except Exception:
-        return False
+        how = None
+    if how:
+        logger.debug(f"CAPTCHA 확인 버튼 클릭({how})")
+        return True
+    if input_loc is not None:
+        try:
+            input_loc.press("Enter")
+            return True
+        except Exception:
+            pass
+    return False
 
 
-def _looks_like_answer(answer: str) -> bool:
-    return bool(answer) and answer.isalnum() and 4 <= len(answer) <= 8
+def dismiss_alert_layer(scope) -> Optional[str]:
+    """위택스 레이어 알림이 떠 있으면 닫고 그 문구를 돌려준다."""
+    try:
+        return scope.evaluate(_JS_DISMISS_ALERT_LAYER)
+    except Exception:
+        return None
 
 
+def _looks_like_answer(answer: Optional[str]) -> bool:
+    return is_valid_answer(answer)
+
+
+# ----------------------------------------------------------------------------
+# 전체 흐름
+# ----------------------------------------------------------------------------
 def solve_and_fill_captcha(page, check_success: Callable[[], bool],
                            max_attempts: int = 15,
                            log: Callable[[str], None] = print,
-                           check_stop: Callable[[], None] = lambda: None) -> bool:
+                           check_stop: Callable[[], None] = lambda: None,
+                           success_wait_ms: int = 4000) -> bool:
     """CAPTCHA를 자동으로 풀어 입력하고 [확인]을 누른다.
 
     check_success(): 이 콜백이 True 를 반환하면(예: 조회 팝업의 다음 요소가
     보이면) 성공으로 보고 즉시 반환한다. 실패하면 '새로고침' 후 재시도한다.
     """
-    solver = CaptchaSolver()
+    solver = get_solver()
     available = solver.get_available_methods()
     if not available:
-        log("사용 가능한 CAPTCHA 자동 풀이 방법이 없습니다 (2CAPTCHA/PaddleOCR 미설정).")
+        log("사용 가능한 CAPTCHA 자동 풀이 방법이 없습니다 (2CAPTCHA/PaddleOCR/ddddocr 미설정). "
+            + python_version_hint())
         return False
 
     log(f"CAPTCHA 자동 풀이 시작 (방법: {', '.join(available)}, 최대 {max_attempts}회 시도)")
 
-    for attempt in range(1, max_attempts + 1):
-        check_stop()
-        if check_success():
-            return True
+    # 틀렸을 때 뜨는 브라우저 alert 문구를 받아 둔다(다른 핸들러가 있어도 같이 동작)
+    dialogs: List[str] = []
 
-        image_data = find_captcha_image(page)
-        if not image_data:
-            log(f"CAPTCHA 이미지를 찾지 못했습니다 (시도 {attempt}/{max_attempts})")
-            click_captcha_refresh(page)
-            page.wait_for_timeout(800)
-            continue
-
-        answer = solver.solve(image_data)
-        if not answer or not _looks_like_answer(answer):
-            log(f"CAPTCHA 인식 실패/이상값 '{answer}' (시도 {attempt}/{max_attempts})")
-            click_captcha_refresh(page)
-            page.wait_for_timeout(800)
-            continue
-
-        input_loc = find_captcha_input(page)
-        if input_loc is None:
-            log(f"CAPTCHA 입력칸을 찾지 못했습니다 (시도 {attempt}/{max_attempts})")
-            click_captcha_refresh(page)
-            page.wait_for_timeout(800)
-            continue
-
+    def _on_dialog(dialog):
+        dialogs.append(dialog.message or "")
         try:
-            input_loc.fill("")
-            input_loc.click()
-            input_loc.press_sequentially(answer, delay=70)
-            input_loc.press("Tab")
-        except Exception as e:
-            log(f"CAPTCHA 입력 오류: {e} (시도 {attempt}/{max_attempts})")
-            click_captcha_refresh(page)
-            page.wait_for_timeout(800)
-            continue
-
-        try:
-            actual = input_loc.input_value()
+            dialog.accept()
         except Exception:
-            actual = None
-        if actual != answer:
-            log(f"CAPTCHA 입력 확인 실패(실제:'{actual}') (시도 {attempt}/{max_attempts})")
-            click_captcha_refresh(page)
-            page.wait_for_timeout(800)
-            continue
+            pass
 
-        log(f"CAPTCHA 입력 완료: {answer}")
-        click_captcha_confirm(page)
-        page.wait_for_timeout(1200)
-        if check_success():
-            log("CAPTCHA 자동 풀이 성공")
-            return True
+    try:
+        page.on("dialog", _on_dialog)
+    except Exception:
+        pass
+
+    def _retry(reason: str, attempt: int, scope) -> None:
+        log(f"{reason} (시도 {attempt}/{max_attempts})")
+        dismiss_alert_layer(scope)
+        if not click_captcha_refresh(scope):
+            page.wait_for_timeout(800)
+
+    try:
+        for attempt in range(1, max_attempts + 1):
+            check_stop()
+            if check_success():
+                return True
+
+            scope = find_captcha_scope(page)
+            dialogs.clear()
+            dismiss_alert_layer(scope)
+
+            image_data = find_captcha_image(scope)
+            if not image_data:
+                _retry("CAPTCHA 이미지를 찾지 못했습니다", attempt, scope)
+                continue
+
+            answer = solver.solve(image_data)
+            if not _looks_like_answer(answer):
+                _retry(f"CAPTCHA 인식 실패/이상값 '{answer}'", attempt, scope)
+                continue
+
+            input_loc = find_captcha_input(scope)
+            if input_loc is None:
+                _retry("CAPTCHA 입력칸을 찾지 못했습니다", attempt, scope)
+                continue
+
+            try:
+                input_loc.fill("")
+                input_loc.click()
+                input_loc.press_sequentially(answer, delay=70)
+            except Exception as e:
+                _retry(f"CAPTCHA 입력 오류: {e}", attempt, scope)
+                continue
+
+            try:
+                actual = input_loc.input_value()
+            except Exception:
+                actual = None
+            if actual != answer:
+                try:
+                    input_loc.fill(answer)
+                    actual = input_loc.input_value()
+                except Exception:
+                    pass
+            if actual != answer:
+                _retry(f"CAPTCHA 입력 확인 실패(실제:'{actual}')", attempt, scope)
+                continue
+
+            log(f"CAPTCHA 입력 완료: {answer}")
+            check_stop()
+            if not click_captcha_confirm(scope, input_loc):
+                log("CAPTCHA 확인 버튼을 찾지 못해 Enter 입력으로 대신했습니다")
+
+            waited = 0
+            failed_msg = None
+            while waited < success_wait_ms:
+                page.wait_for_timeout(250)
+                waited += 250
+                if check_success():
+                    log("CAPTCHA 자동 풀이 성공")
+                    return True
+                layer_msg = dismiss_alert_layer(scope)
+                msg = layer_msg or (dialogs[-1] if dialogs else None)
+                if msg and any(k in msg for k in _ALERT_KEYWORDS):
+                    failed_msg = msg
+                    break
+
+            if check_success():
+                log("CAPTCHA 자동 풀이 성공")
+                return True
+            _retry(f"CAPTCHA 검증 실패: {failed_msg or '응답 없음'}", attempt, scope)
+    finally:
+        try:
+            page.remove_listener("dialog", _on_dialog)
+        except Exception:
+            pass
 
     log(f"CAPTCHA 자동 풀이 {max_attempts}회 모두 실패")
     return check_success()

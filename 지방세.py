@@ -35,6 +35,7 @@ reexec_if_needed(__file__)
 
 from wetax.captcha import warm_up_solver
 from wetax.captcha_browser import solve_and_fill_captcha
+from wetax.ime import sync_composition_font
 
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -796,9 +797,8 @@ class App(tk.Tk):
             pass
         super().__init__()
         self.title("위택스 위임자 등록 자동화")
-        # Windows IME가 조합 중인 마지막 한글만 별도 글꼴/배율로 그리지 않도록
-        # point 단위 튜플 대신 DPI를 반영한 하나의 named pixel font를 공유한다.
-        # 음수 size는 Tk에서 pixel 단위이므로 IME와 Tk의 DPI 이중 환산도 피한다.
+        # Tk 글꼴은 DPI를 반영한 pixel 단위로 지정한다.
+        # Windows IME 조합 글꼴은 별도이므로 이름 칸에 포커스가 올 때 동기화한다.
         font_pixels = max(1, round(self.winfo_fpixels("1i") * 10 / 72))
         self.ui_font = tkfont.Font(
             self, name="WetaxUIFont", family="맑은 고딕", size=-font_pixels
@@ -820,8 +820,11 @@ class App(tk.Tk):
 
         ttk.Label(frm, text="이름").grid(row=0, column=0, sticky="w", pady=4)
         self.name_var = tk.StringVar()
-        tk.Entry(frm, textvariable=self.name_var, width=40, font=self.ui_font,
-                 relief="solid", bd=1).grid(row=0, column=1, sticky="w", ipady=2)
+        self.name_entry = tk.Entry(frm, textvariable=self.name_var, width=40, font=self.ui_font,
+                                   relief="solid", bd=1)
+        self.name_entry.grid(row=0, column=1, sticky="w", ipady=2)
+        self.name_entry.bind("<FocusIn>", self._sync_name_ime, add="+")
+        self.name_entry.bind("<KeyRelease>", self._sync_name_ime, add="+")
 
         ttk.Label(frm, text="주민등록번호").grid(row=1, column=0, sticky="w", pady=4)
         rrn_row = ttk.Frame(frm)
@@ -892,6 +895,8 @@ class App(tk.Tk):
         self.run_btn.pack(side="left", padx=4)
         self.stop_btn = ttk.Button(btn_row, text="중지", command=self.on_stop, state="disabled")
         self.stop_btn.pack(side="left")
+        self.output_btn = ttk.Button(btn_row, text="저장 폴더 열기", command=self.on_open_output)
+        self.output_btn.pack(side="left", padx=4)
         self.stop_event = threading.Event()
 
         ttk.Label(frm, text="진행 로그").grid(row=8, column=0, sticky="nw")
@@ -907,6 +912,16 @@ class App(tk.Tk):
         self._show_selection_status(
             "과세내역을 조회하면 이곳에 연도별 발급 항목이 표시됩니다."
         )
+
+    def _sync_name_ime(self, event=None):
+        sync_composition_font(self.name_entry, self.ui_font)
+
+    def on_open_output(self):
+        try:
+            OUT_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(OUT_DIR))
+        except OSError as exc:
+            messagebox.showerror("저장 폴더", f"저장 폴더를 열 수 없습니다.\n{OUT_DIR}\n\n{exc}")
 
     def _show_selection_status(self, text):
         """메인 화면 오른쪽의 발급 항목 영역을 안내 문구로 바꾼다."""
@@ -1176,10 +1191,6 @@ class App(tk.Tk):
     def _worker(self, name, rrn, pw, cert_index):
         bot = None
         try:
-            self.log("2단계: 엑셀 생성")
-            xlsx = make_delegate_excel(name, rrn)
-            self.log(f"생성됨: {xlsx}")
-
             bot = WetaxBot(self.log, pw, cert_index, self.stop_event)
             if self.do_issue_var.get():
                 # OCR 모델 초기화가 느리므로 로그인/위임 단계 동안 백그라운드에서 미리 준비한다
@@ -1188,7 +1199,7 @@ class App(tk.Tk):
 
             bot.login()
             if self.do_delegate_var.get():
-                bot.register_delegate(xlsx)
+                self._register_with_temporary_excel(bot, name, rrn)
             else:
                 self.log("3단계(위임자 등록) 건너뜀")
             pdf = None
@@ -1234,6 +1245,19 @@ class App(tk.Tk):
                     pass
             self.after(0, lambda: (self.run_btn.configure(state="normal"),
                                    self.stop_btn.configure(state="disabled")))
+
+    def _register_with_temporary_excel(self, bot, name, rrn):
+        self.log("2단계: 엑셀 생성")
+        xlsx = make_delegate_excel(name, rrn)
+        try:
+            bot.register_delegate(xlsx)
+        finally:
+            try:
+                xlsx.unlink(missing_ok=True)
+            except OSError as exc:
+                self.log(f"위임자등록 임시 엑셀 삭제 실패: {xlsx} ({exc})")
+                self.after(0, lambda path=xlsx: messagebox.showwarning(
+                    "임시 파일 삭제 실패", f"개인정보가 포함된 임시 엑셀을 직접 삭제해 주세요.\n{path}"))
 
 
 if __name__ == "__main__":

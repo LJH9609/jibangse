@@ -13,6 +13,73 @@ APP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(APP)
 
 
+class OutputFolderTests(unittest.TestCase):
+    def test_button_creates_and_opens_output_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / '결과 폴더'
+            with patch.object(APP, 'OUT_DIR', folder), patch.object(APP.os, 'startfile') as open_folder:
+                APP.App.on_open_output(Mock())
+                self.assertTrue(folder.is_dir())
+                open_folder.assert_called_once_with(str(folder))
+
+    def test_open_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(APP, 'OUT_DIR', Path(tmp)), patch.object(
+                APP.os, 'startfile', side_effect=OSError('unavailable')
+            ), patch.object(APP.messagebox, 'showerror') as error:
+                APP.App.on_open_output(Mock())
+                error.assert_called_once()
+                self.assertIn('unavailable', error.call_args.args[1])
+
+
+class TemporaryExcelTests(unittest.TestCase):
+    def test_delete_failure_warns_without_hiding_registration_error(self):
+        app = Mock()
+        app.after.side_effect = lambda delay, callback: callback()
+        bot = Mock()
+        bot.register_delegate.side_effect = RuntimeError('registration failed')
+        xlsx = Mock()
+        xlsx.unlink.side_effect = PermissionError('locked')
+        with patch.object(APP, 'make_delegate_excel', return_value=xlsx), patch.object(
+            APP.messagebox, 'showwarning'
+        ) as warning:
+            with self.assertRaisesRegex(RuntimeError, 'registration failed'):
+                APP.App._register_with_temporary_excel(app, bot, '테스트', '')
+            warning.assert_called_once()
+
+    def test_issue_only_does_not_create_excel(self):
+        app = Mock()
+        app.do_delegate_var.get.return_value = False
+        app.do_issue_var.get.return_value = False
+        with patch.object(APP, 'WetaxBot') as bot_type, patch.object(APP, 'make_delegate_excel') as make:
+            bot_type.return_value.ctx.pages = []
+            APP.App._worker(app, '테스트', '', '', 1)
+            make.assert_not_called()
+            app._register_with_temporary_excel.assert_not_called()
+
+    def test_generated_excel_removed_on_success_error_and_stop(self):
+        for failure in (None, RuntimeError('upload failed'), APP.StopRequested()):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                xlsx = Path(tmp) / '위임자등록_테스트.xlsx'
+                xlsx.write_bytes(b'temporary personal data')
+                pdf = Path(tmp) / 'result.pdf'
+                pdf.write_bytes(b'keep')
+                bot = Mock()
+                def register(path):
+                    self.assertTrue(path.exists())
+                    if failure:
+                        raise failure
+                bot.register_delegate.side_effect = register
+                with patch.object(APP, 'make_delegate_excel', return_value=xlsx):
+                    if failure:
+                        with self.assertRaises(type(failure)):
+                            APP.App._register_with_temporary_excel(Mock(), bot, '테스트', '')
+                    else:
+                        APP.App._register_with_temporary_excel(Mock(), bot, '테스트', '')
+                self.assertFalse(xlsx.exists())
+                self.assertEqual(pdf.read_bytes(), b'keep')
+
+
 class IssuanceTests(unittest.TestCase):
     def setUp(self):
         self.bot = APP.WetaxBot(Mock(), '', stop_event=threading.Event())

@@ -7,7 +7,7 @@ import base64
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -237,6 +237,29 @@ class CaptchaBrowserTests(unittest.TestCase):
             )
         self.assertFalse(ok)
         self.assertEqual(self.page.input_value("#captchaAnswer"), "")
+
+    def test_wrong_answer_in_iframe_dismisses_parent_alert_and_retries(self):
+        inner = _captcha_html().replace(
+            "else window.__wrong=(window.__wrong||0)+1;",
+            "else parent.document.getElementById('divAlertPop').style.display='block';"
+        ).replace('"', '&quot;')
+        self.page.set_content(f'''<iframe srcdoc="{inner}" style="width:600px;height:300px"></iframe>
+            <div id="divAlertPop" style="display:none;position:fixed;inset:0;background:white">
+              <p>자동입력방지문자가 올바르지 않습니다.</p>
+              <button onclick="this.parentElement.style.display='none'">확인</button>
+            </div>''')
+        frame = self.page.frame_locator('iframe')
+        frame.locator('#captchaAnswer').wait_for(state='visible')
+        solver = Mock()
+        solver.get_available_methods.return_value = ['Fake']
+        solver.solve.side_effect = ['000000', _ANSWER]
+        with patch.object(cb, 'get_solver', return_value=solver):
+            ok = cb.solve_and_fill_captcha(
+                self.page, lambda: frame.locator('#success').is_visible(),
+                max_attempts=2, success_wait_ms=250, log=lambda *_: None)
+        self.assertTrue(ok)
+        self.assertEqual(solver.solve.call_count, 2)
+        self.assertFalse(self.page.locator('#divAlertPop').is_visible())
 
     def test_solve_and_fill_returns_false_when_no_method_available(self):
         fake_solver = type("Solver", (), {"get_available_methods": lambda self: []})()

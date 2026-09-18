@@ -200,7 +200,8 @@ _JS_CLICK_CONFIRM = r"""
 # 위택스 레이어 알림(#divAlertPop 등)이 떠 있으면 문구를 읽고 [확인]으로 닫는다.
 _JS_DISMISS_ALERT_LAYER = r"""
 () => {
-    const visible = el => el.offsetParent !== null;
+    const visible = el => el.getClientRects().length > 0 &&
+        getComputedStyle(el).visibility !== 'hidden';
     const layers = Array.from(document.querySelectorAll('#divAlertPop, .layer-info, .layer-alert, [role=alertdialog]'))
         .filter(visible);
     for (const layer of layers) {
@@ -455,9 +456,19 @@ def solve_and_fill_captcha(page, check_success: Callable[[], bool],
 
     def _retry(reason: str, attempt: int, scope) -> None:
         log(f"{reason} (시도 {attempt}/{max_attempts})")
-        dismiss_alert_layer(scope)
+        _dismiss_alerts()
+        check_stop()
         if not click_captcha_refresh(scope):
             page.wait_for_timeout(800)
+
+    def _dismiss_alerts() -> Optional[str]:
+        # CAPTCHA는 iframe 안에, 오류 알림은 부모 페이지에 뜰 수도 있다.
+        message = None
+        for alert_scope in _scopes(page):
+            current = dismiss_alert_layer(alert_scope)
+            if current:
+                message = current
+        return message
 
     try:
         for attempt in range(1, max_attempts + 1):
@@ -467,7 +478,7 @@ def solve_and_fill_captcha(page, check_success: Callable[[], bool],
 
             scope = find_captcha_scope(page)
             dialogs.clear()
-            dismiss_alert_layer(scope)
+            _dismiss_alerts()
 
             image_data = find_captcha_image(scope)
             if not image_data:
@@ -514,12 +525,13 @@ def solve_and_fill_captcha(page, check_success: Callable[[], bool],
             waited = 0
             failed_msg = None
             while waited < success_wait_ms:
+                check_stop()
                 page.wait_for_timeout(250)
                 waited += 250
                 if check_success():
                     log("CAPTCHA 자동 풀이 성공")
                     return True
-                layer_msg = dismiss_alert_layer(scope)
+                layer_msg = _dismiss_alerts()
                 msg = layer_msg or (dialogs[-1] if dialogs else None)
                 if msg and any(k in msg for k in _ALERT_KEYWORDS):
                     failed_msg = msg

@@ -530,6 +530,27 @@ class WetaxBot:
         self.log(f"{year}년 조회 결과 {len(rows)}건")
         return rows
 
+    def query_tax_items(self, name, rrn, years, wait_captcha):
+        """조회 화면을 복구해 최대 3회 시도한다. 등록/발급은 반복하지 않는다."""
+        from playwright.sync_api import Error as BrowserError
+
+        for attempt in range(1, 4):
+            self.check_stop()
+            try:
+                self.open_target_search(name, rrn, wait_captcha)
+                return self.collect_tax_items(years)
+            except StopRequested:
+                raise
+            except (BrowserError, RuntimeError) as exc:
+                self.check_stop()
+                if attempt == 3 or self.page.is_closed():
+                    raise
+                self.log(f"과세내역 조회 실패: {exc} / 자동 재시도 {attempt + 1}/3")
+                # 이벤트를 처리하면서 대기해야 중지 버튼과 브라우저 종료에 반응한다.
+                for _ in range(attempt * 8):
+                    self.check_stop()
+                    self.page.wait_for_timeout(250)
+
     def collect_tax_items(self, years):
         """연도별로 각각 검색해 항목 목록을 모은다. 팝업은 열어 둔 채로 둔다."""
         items = []
@@ -1204,8 +1225,7 @@ class App(tk.Tk):
                 self.log("3단계(위임자 등록) 건너뜀")
             pdf = None
             if self.do_issue_var.get():
-                bot.open_target_search(name, rrn, self._ask_captcha)
-                items = bot.collect_tax_items(self.years)
+                items = bot.query_tax_items(name, rrn, self.years, self._ask_captcha)
                 if not items:
                     raise RuntimeError("조회된 과세내역이 없습니다.")
                 selected = self._choose_items(items)

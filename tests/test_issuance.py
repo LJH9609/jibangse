@@ -80,6 +80,80 @@ class TemporaryExcelTests(unittest.TestCase):
                 self.assertEqual(pdf.read_bytes(), b'keep')
 
 
+class SearchRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = APP.WetaxBot(Mock(), '', stop_event=threading.Event())
+        self.bot.page = Mock()
+        self.bot.page.is_closed.return_value = False
+        self.bot.open_target_search = Mock()
+        self.bot.collect_tax_items = Mock(return_value=[{'key': 'A'}])
+        self.wait_captcha = Mock()
+
+    def search(self):
+        return self.bot.query_tax_items('테스트', '000000-0000000', [2025], self.wait_captcha)
+
+    def test_reopens_search_after_temporary_open_failure(self):
+        self.bot.open_target_search.side_effect = [RuntimeError('temporary'), None]
+        self.assertEqual(self.search(), [{'key': 'A'}])
+        self.assertEqual(self.bot.open_target_search.call_count, 2)
+        self.bot.collect_tax_items.assert_called_once_with([2025])
+
+    def test_discards_partial_collection_and_reopens(self):
+        self.bot.collect_tax_items.side_effect = [RuntimeError('temporary'), [{'key': 'B'}]]
+        self.assertEqual(self.search(), [{'key': 'B'}])
+        self.assertEqual(self.bot.open_target_search.call_count, 2)
+
+    def test_persistent_failure_is_bounded(self):
+        self.bot.open_target_search.side_effect = RuntimeError('temporary')
+        with self.assertRaisesRegex(RuntimeError, 'temporary'):
+            self.search()
+        self.assertEqual(self.bot.open_target_search.call_count, 3)
+
+    def test_stop_and_closed_browser_are_not_retried(self):
+        self.bot.open_target_search.side_effect = APP.StopRequested()
+        with self.assertRaises(APP.StopRequested):
+            self.search()
+        self.assertEqual(self.bot.open_target_search.call_count, 1)
+        self.bot.open_target_search.reset_mock()
+        self.bot.open_target_search.side_effect = RuntimeError('closed')
+        self.bot.page.is_closed.return_value = True
+        with self.assertRaisesRegex(RuntimeError, 'closed'):
+            self.search()
+        self.assertEqual(self.bot.open_target_search.call_count, 1)
+
+    def test_stop_during_retry_delay(self):
+        self.bot.open_target_search.side_effect = RuntimeError('temporary')
+        self.bot.page.wait_for_timeout.side_effect = lambda _: self.bot.stop_event.set()
+        with self.assertRaises(APP.StopRequested):
+            self.search()
+        self.assertEqual(self.bot.open_target_search.call_count, 1)
+
+    def test_empty_results_are_returned_without_retry(self):
+        self.bot.collect_tax_items.return_value = []
+        self.assertEqual(self.search(), [])
+        self.bot.open_target_search.assert_called_once()
+
+    def test_worker_retries_query_without_repeating_registration_or_issuance(self):
+        app = Mock()
+        app.years = [2025]
+        app.stop_event = self.bot.stop_event
+        app._choose_items.return_value = [{'key': 'A'}]
+        self.bot.start = Mock()
+        self.bot.login = Mock()
+        self.bot.close = Mock()
+        self.bot.issue_selected = Mock()
+        self.bot.print_certificate = Mock(return_value=None)
+        self.bot.ctx = Mock(pages=[])
+        self.bot.open_target_search.side_effect = [RuntimeError('temporary'), None]
+        with patch.object(APP, 'WetaxBot', return_value=self.bot), patch.object(
+            APP.threading, 'Thread'
+        ):
+            APP.App._worker(app, '테스트', '000000-0000000', '', 1)
+        app._register_with_temporary_excel.assert_called_once()
+        self.assertEqual(self.bot.open_target_search.call_count, 2)
+        self.bot.issue_selected.assert_called_once_with([{'key': 'A'}])
+
+
 class IssuanceTests(unittest.TestCase):
     def setUp(self):
         self.bot = APP.WetaxBot(Mock(), '', stop_event=threading.Event())

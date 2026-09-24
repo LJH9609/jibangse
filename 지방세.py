@@ -19,6 +19,7 @@
 import base64
 import json
 import os
+import queue
 import re
 import sys
 import threading
@@ -180,10 +181,32 @@ class WetaxBot:
         except Exception as e:
             self.log(f"크롬 실행 실패, 내장 크로미움으로 실행: {e}")
             self.ctx = self.pw.chromium.launch_persistent_context(str(USER_DATA_DIR), **opts)
-        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+        self._attach_page(self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page())
+
+    def _attach_page(self, page):
+        self.page = page
         self.page.set_default_timeout(20000)
         # confirm/alert 자동 확인
         self.page.on("dialog", self._on_dialog)
+
+    def is_alive(self) -> bool:
+        """이전 실행의 브라우저를 계속 쓸 수 있는지 확인한다.
+        작업 탭이 닫혔으면 남은 탭으로 옮겨 붙는다."""
+        try:
+            # 왕복 호출을 해야 대기 중 쌓인 브라우저 이벤트(탭/창 닫힘)가 반영된다
+            self.page.title()
+            return True
+        except Exception:
+            pass
+        try:
+            pages = [p for p in self.ctx.pages if not p.is_closed()]
+            if not pages:
+                return False
+            self._attach_page(pages[0])
+            self.page.title()
+            return True
+        except Exception:
+            return False
 
     def _on_dialog(self, d):
         self.last_dialog = d.message
@@ -919,6 +942,12 @@ class App(tk.Tk):
         self.output_btn = ttk.Button(btn_row, text="저장 폴더 열기", command=self.on_open_output)
         self.output_btn.pack(side="left", padx=4)
         self.stop_event = threading.Event()
+        # Playwright sync API는 만든 스레드에서만 쓸 수 있으므로, 브라우저를 소유한
+        # 스레드 하나가 실행 요청을 차례로 처리한다. 중지해도 브라우저는 남는다.
+        self.bot = None
+        self._jobs = queue.Queue()
+        self._browser_thread = None
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         ttk.Label(frm, text="진행 로그").grid(row=8, column=0, sticky="nw")
         self.log_box = tk.Text(frm, height=7, width=58, state="disabled")
@@ -1025,7 +1054,10 @@ class App(tk.Tk):
         self.stop_event.clear()
         self.run_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        threading.Thread(target=self._worker, args=(name, rrn, pw, cert_index), daemon=True).start()
+        self._jobs.put((name, rrn, pw, cert_index))
+        if not (self._browser_thread and self._browser_thread.is_alive()):
+            self._browser_thread = threading.Thread(target=self._browser_loop, daemon=True)
+            self._browser_thread.start()
 
     def _choose_items(self, items):
         """워커 스레드에서 호출: 메인 화면에 항목을 표시하고 선택을 기다린다."""
@@ -1209,14 +1241,58 @@ class App(tk.Tk):
         self.log("중지 요청됨. 현재 단계가 끝나는 대로 멈춥니다.")
         self.stop_btn.configure(state="disabled")
 
-    def _worker(self, name, rrn, pw, cert_index):
-        bot = None
+    def _on_close(self):
+        """창을 닫으면 진행 중인 작업을 멈추고 브라우저를 닫은 뒤 종료한다."""
+        self.stop_event.set()
+        self._jobs.put(None)
+        deadline = time.monotonic() + 5
+
+        def wait():
+            t = self._browser_thread
+            if t and t.is_alive() and time.monotonic() < deadline:
+                self.after(100, wait)
+            else:
+                self.destroy()
+
+        wait()
+
+    def _browser_loop(self):
+        """브라우저 스레드: 실행 요청을 받아 처리하고, 앱을 닫을 때 브라우저를 닫는다."""
         try:
-            bot = WetaxBot(self.log, pw, cert_index, self.stop_event)
+            while True:
+                job = self._jobs.get()
+                if job is None:
+                    break
+                self._worker(*job)
+        finally:
+            self._close_bot()
+
+    def _close_bot(self):
+        if self.bot:
+            try:
+                self.bot.close()
+            except Exception:
+                pass
+            self.bot = None
+
+    def _ensure_bot(self, pw, cert_index):
+        """이전 실행의 브라우저가 살아 있으면 그대로 쓰고, 아니면 새로 연다."""
+        if self.bot and self.bot.is_alive():
+            self.log("열려 있는 브라우저를 이어서 사용합니다.")
+            self.bot.cert_password = pw
+            self.bot.cert_index = max(1, int(cert_index))
+            return self.bot
+        self._close_bot()
+        self.bot = WetaxBot(self.log, pw, cert_index, self.stop_event)
+        self.bot.start()
+        return self.bot
+
+    def _worker(self, name, rrn, pw, cert_index):
+        try:
             if self.do_issue_var.get():
                 # OCR 모델 초기화가 느리므로 로그인/위임 단계 동안 백그라운드에서 미리 준비한다
                 threading.Thread(target=warm_up_solver, daemon=True).start()
-            bot.start()
+            bot = self._ensure_bot(pw, cert_index)
 
             bot.login()
             if self.do_delegate_var.get():
@@ -1233,7 +1309,7 @@ class App(tk.Tk):
                     raise StopRequested()
                 bot.issue_selected(selected)
                 pdf = bot.print_certificate(name)
-            self.log("완료. 브라우저는 확인 후 직접 닫으세요.")
+            self.log("완료. 브라우저는 열어 둡니다. 다시 실행하면 이어서 사용합니다.")
             msg = "절차가 끝났습니다."
             if pdf:
                 msg += f"\n\nPDF 저장 위치:\n{pdf}"
@@ -1242,14 +1318,8 @@ class App(tk.Tk):
                 except Exception:
                     pass
             self.after(0, lambda: messagebox.showinfo("완료", msg))
-            # 브라우저를 열어둔 채 대기 (사용자가 창을 닫거나 중지를 누를 때까지)
-            try:
-                while bot.ctx.pages and not self.stop_event.is_set():
-                    time.sleep(0.5)
-            except Exception:
-                pass
         except StopRequested:
-            self.log("중지되었습니다.")
+            self.log("중지되었습니다. 브라우저는 열어 둡니다.")
         except Exception as e:
             error_message = str(e)
             self.log(f"오류: {error_message}")
@@ -1258,11 +1328,6 @@ class App(tk.Tk):
                 lambda msg=error_message: messagebox.showerror("오류", msg),
             )
         finally:
-            if bot:
-                try:
-                    bot.close()
-                except Exception:
-                    pass
             self.after(0, lambda: (self.run_btn.configure(state="normal"),
                                    self.stop_btn.configure(state="disabled")))
 

@@ -145,13 +145,48 @@ class SearchRetryTests(unittest.TestCase):
         self.bot.print_certificate = Mock(return_value=None)
         self.bot.ctx = Mock(pages=[])
         self.bot.open_target_search.side_effect = [RuntimeError('temporary'), None]
-        with patch.object(APP, 'WetaxBot', return_value=self.bot), patch.object(
-            APP.threading, 'Thread'
-        ):
+        app._ensure_bot.return_value = self.bot
+        with patch.object(APP.threading, 'Thread'):
             APP.App._worker(app, '테스트', '000000-0000000', '', 1)
         app._register_with_temporary_excel.assert_called_once()
         self.assertEqual(self.bot.open_target_search.call_count, 2)
         self.bot.issue_selected.assert_called_once_with([{'key': 'A'}])
+
+    def test_stop_keeps_browser_open(self):
+        app = Mock()
+        app.years = [2025]
+        app.do_delegate_var.get.return_value = False
+        app._ensure_bot.return_value = self.bot
+        app._choose_items.return_value = []
+        self.bot.login = Mock()
+        self.bot.close = Mock()
+        self.bot.query_tax_items = Mock(return_value=[{'key': 'A'}])
+        with patch.object(APP.threading, 'Thread'):
+            APP.App._worker(app, '테스트', '000000-0000000', '', 1)
+        self.bot.close.assert_not_called()
+
+
+class BrowserReuseTests(unittest.TestCase):
+    def test_live_browser_is_reused_with_new_credentials(self):
+        app = Mock()
+        old = Mock()
+        old.is_alive.return_value = True
+        app.bot = old
+        with patch.object(APP, 'WetaxBot') as new_bot:
+            bot = APP.App._ensure_bot(app, 'new-pw', 3)
+        self.assertIs(bot, old)
+        new_bot.assert_not_called()
+        self.assertEqual((old.cert_password, old.cert_index), ('new-pw', 3))
+
+    def test_closed_browser_is_replaced(self):
+        app = Mock()
+        app.bot = Mock()
+        app.bot.is_alive.return_value = False
+        with patch.object(APP, 'WetaxBot') as new_bot:
+            bot = APP.App._ensure_bot(app, 'pw', 1)
+        app._close_bot.assert_called_once()
+        new_bot.return_value.start.assert_called_once()
+        self.assertIs(bot, new_bot.return_value)
 
 
 class IssuanceTests(unittest.TestCase):

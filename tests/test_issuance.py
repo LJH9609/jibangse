@@ -1,5 +1,8 @@
 """Offline regressions: never connect to Wetax or use real taxpayer data."""
+import base64
+import html
 import importlib.util
+import sys
 import threading
 import tempfile
 import unittest
@@ -574,6 +577,205 @@ class ApplicationTableTests(unittest.TestCase):
         self.assertEqual(len(self.page.context.pages), 1)
 
 
+class PasswordStorageTests(unittest.TestCase):
+    """인증서 비밀번호는 DPAPI 암호문으로만 저장한다."""
+
+    def run_app(self, cfg, protect=None):
+        saved = []
+        patches = [patch.object(APP, 'load_config', return_value=dict(cfg)),
+                   patch.object(APP, 'save_config', side_effect=lambda c: saved.append(dict(c)))]
+        if protect is not None:
+            patches.append(patch.object(APP, '_protect', side_effect=protect))
+        for p in patches:
+            p.start()
+        try:
+            root = APP.App()
+            root.withdraw()
+            return root, saved
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_protect_refuses_without_dpapi(self):
+        with patch.dict('sys.modules', {'win32crypt': None}):
+            with self.assertRaises(ImportError):
+                APP._protect('secret')
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows DPAPI')
+    def test_dpapi_round_trip(self):
+        token = APP._protect('비밀123')
+        self.assertTrue(token.startswith('dpapi:'))
+        self.assertNotIn('비밀123', token)
+        self.assertEqual(APP._unprotect(token), '비밀123')
+
+    def test_legacy_b64_password_is_reencrypted_on_start(self):
+        legacy = 'b64:' + base64.b64encode('secret'.encode()).decode()
+        root, saved = self.run_app({'cert_password': legacy}, protect=lambda pw: 'dpapi:X')
+        try:
+            self.assertEqual(root.pw_var.get(), 'secret')
+            self.assertEqual(saved[-1]['cert_password'], 'dpapi:X')
+        finally:
+            root.destroy()
+
+    def test_legacy_password_is_removed_when_encryption_fails(self):
+        def fail(pw):
+            raise ImportError('no win32crypt')
+        root, saved = self.run_app({'cert_password': 'plain-secret'}, protect=fail)
+        try:
+            self.assertNotIn('cert_password', saved[-1])
+            self.assertFalse(root.save_pw_var.get())
+            self.assertEqual(root.pw_var.get(), 'plain-secret')   # 이번 실행에는 그대로 쓴다
+        finally:
+            root.destroy()
+
+    def test_dpapi_password_is_left_alone(self):
+        root, saved = self.run_app({'cert_password': 'dpapi:unreadable'})
+        try:
+            self.assertEqual(saved, [])
+        finally:
+            root.destroy()
+
+    def test_run_does_not_save_when_encryption_fails(self):
+        app = Mock()
+        app.name_var.get.return_value = '테스트'
+        app.rrn1_var.get.return_value = '000000'
+        app.rrn2_var.get.return_value = '0000000'
+        app.pw_var.get.return_value = 'secret'
+        app.cert_idx_var.get.return_value = '1'
+        app.year1_var.get.return_value = '2025'
+        app.year2_var.get.return_value = '2025'
+        app.save_pw_var.get.return_value = True
+        app.cfg = {'cert_password': 'dpapi:old'}
+        saved = []
+        with patch.object(APP, '_protect', side_effect=ImportError('no win32crypt')), \
+                patch.object(APP, 'save_config', side_effect=lambda c: saved.append(dict(c))), \
+                patch.object(APP.messagebox, 'showwarning') as warning:
+            APP.App.on_run(app)
+        self.assertNotIn('cert_password', saved[-1])
+        self.assertNotIn('secret', repr(saved))
+        app.save_pw_var.set.assert_called_once_with(False)
+        warning.assert_called_once()
+        app._jobs.put.assert_called_once()   # 저장만 건너뛰고 실행은 계속한다
+
+
+class DelegateExcelTests(unittest.TestCase):
+    """위택스는 공유 문자열 셀만 받는다: A3/B3 문자열만 바뀌고 나머지는 원본 그대로여야 한다."""
+
+    def test_only_name_and_rrn_strings_change(self):
+        import re
+        import zipfile
+        from xml.sax.saxutils import unescape
+        with tempfile.TemporaryDirectory() as tmp, patch.object(APP, 'OUT_DIR', Path(tmp)):
+            out = APP.make_delegate_excel('홍&길동', '999999-9999999')  # 서식 원본 B3와 다른 가짜 번호
+            with zipfile.ZipFile(APP.TEMPLATE_XLSX) as src, zipfile.ZipFile(out) as dst:
+                self.assertEqual(src.namelist(), dst.namelist())
+                for name in src.namelist():
+                    if name != 'xl/sharedStrings.xml':
+                        self.assertEqual(src.read(name), dst.read(name), name)
+                sheet = src.read('xl/worksheets/sheet1.xml').decode('utf-8')
+
+                def index(cell):
+                    return int(re.search(r'<c r="%s"[^>]*t="s"[^>]*>\s*<v>(\d+)</v>' % cell,
+                                         sheet).group(1))
+
+                def items(zf):
+                    return re.findall(r'<si>(.*?)</si>', zf.read('xl/sharedStrings.xml').decode('utf-8'),
+                                      flags=re.S)
+
+                before, after = items(src), items(dst)
+                self.assertEqual(len(before), len(after))
+                changed = {i for i, (a, b) in enumerate(zip(before, after)) if a != b}
+                self.assertEqual(changed, {index('A3'), index('B3')})
+                self.assertEqual(unescape(re.sub(r'</?t>', '', after[index('A3')])), '홍&길동')
+                self.assertEqual(unescape(re.sub(r'</?t>', '', after[index('B3')])), '999999-9999999')
+
+
+class WetaxFlowTests(unittest.TestCase):
+    """위임자 등록·위임자 선택 흐름을 위택스 마크업을 흉내 낸 로컬 HTML로 확인한다."""
+
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+        cls.playwright = sync_playwright().start()
+        try:
+            cls.browser = cls.playwright.chromium.launch(headless=True, channel='chrome')
+        except Exception:
+            try:
+                cls.browser = cls.playwright.chromium.launch(headless=True)
+            except Exception:
+                cls.playwright.stop()
+                raise
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.playwright.stop()
+
+    def setUp(self):
+        self.context = self.browser.new_context()
+        self.page = self.context.new_page()
+        self.page.wait_for_timeout = lambda ms: None   # 고정 대기를 없애 테스트를 빠르게 한다
+        self.bot = APP.WetaxBot(Mock(), '', stop_event=threading.Event())
+        self.bot._attach_page(self.page)
+        self.page.set_default_timeout(5000)
+
+    def tearDown(self):
+        self.context.close()
+
+    def serve(self, html):
+        self.context.route('**/*', lambda route: route.fulfill(
+            status=200, content_type='text/html; charset=utf-8', body=html))
+
+    def test_register_delegate_uploads_verifies_consents_and_registers(self):
+        self.serve('''
+            <select id="anmQlfcCd"><option value="01">개인</option><option value="02">세무사</option></select>
+            <input id="file_upload_0_" type="file">
+            <button id="btnVerifyDlgp" onclick="document.getElementById('consent').style.display='block'">검증</button>
+            <div id="consent" style="display:none">
+              <input id="divAttentionYn" type="checkbox" style="opacity:0;position:absolute">
+              <label for="divAttentionYn">동의합니다</label>
+            </div>
+            <button id="btnRegisterDlgp" onclick="window.registered = {
+                kind: document.getElementById('anmQlfcCd').value,
+                file: document.getElementById('file_upload_0_').files[0].name,
+                agreed: document.getElementById('divAttentionYn').checked}">등록</button>
+        ''')
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx = Path(tmp) / 'upload.xlsx'
+            xlsx.write_bytes(b'fixture')
+            self.bot.register_delegate(xlsx)
+        self.assertEqual(self.page.evaluate('window.registered'),
+                         {'kind': '02', 'file': 'upload.xlsx', 'agreed': True})
+
+    def test_delegate_selection_picks_matching_row_and_opens_search(self):
+        frame = (
+            "<input id='condDlgpNm'><input id='condDlgpNoEnc1'><input id='condDlgpNoEnc2'>"
+            "<table><tbody id='rows'>"
+            "<tr style='display:none'><td><input type='radio' name='rdo_tbl_listDlgpUser' id='tpl'></td></tr>"
+            "</tbody></table>"
+            "<button id='btnDlgpSearch' onclick=\"document.getElementById('rows').insertAdjacentHTML('beforeend',"
+            "'<tr><td><input type=radio name=rdo_tbl_listDlgpUser id=r1 style=display:none><label for=r1>선택</label></td><td>다른사람</td><td>111111-*******</td></tr>'"
+            "+'<tr><td><input type=radio name=rdo_tbl_listDlgpUser id=r2 style=display:none><label for=r2>선택</label></td><td>테스트</td><td>000000-*******</td></tr>')\">조회</button>"
+            "<button id='btnDlgpSelect' onclick=\"parent.window.chosen = document.querySelector('input:checked').id;"
+            "parent.document.querySelector('iframe').style.display='none'\">선택</button>"
+        )
+        self.serve(f'''
+            <button id="btnDlgpLst">납세자 조회</button>
+            <iframe name="cmnPopup_dlgp" srcdoc="{html.escape(frame, quote=True)}"></iframe>
+            <button id="btnTxtDtcn" onclick="document.getElementById('pop').style.display='block'">발급대상 조회</button>
+            <div id="pop" style="display:none">
+              <select id="ctpv"><option value="11">서울</option><option value="99999">전국</option></select>
+              <input id="ms-selectall" type="checkbox">
+            </div>
+        ''')
+        wait_captcha = Mock()
+        self.bot.open_target_search('테스트', '000000-0000000', wait_captcha)
+        self.assertEqual(self.page.evaluate('window.chosen'), 'r2')
+        self.assertEqual(self.page.input_value('#ctpv'), '99999')
+        self.assertTrue(self.page.is_checked('#ms-selectall'))
+        wait_captcha.assert_not_called()
+
+
 class SelectionGuiTests(unittest.TestCase):
     def test_gui_returns_only_checked_item(self):
         with patch.object(APP, 'load_config', return_value={}):
@@ -629,6 +831,58 @@ class SelectionGuiTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(errors, [])
             self.assertEqual(results, [items[0]])
+        finally:
+            root.destroy()
+
+
+class SelectAllGuiTests(unittest.TestCase):
+    def test_select_all_checks_only_that_year(self):
+        with patch.object(APP, 'load_config', return_value={}):
+            root = APP.App()
+        root.withdraw()
+        root.log = Mock()
+        items = [dict(year=y, key=f'{y}-{i}', 세목명='Test', 과세대상='Target',
+                      관할='District', 부과년월='202501')
+                 for y, n in [(2024, 2), (2025, 1)] for i in range(n)]
+        results, errors = [], []
+
+        def walk(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from walk(child)
+
+        def worker():
+            try:
+                results.extend(root._choose_items(items))
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                root.after(0, root.quit)
+
+        def choose():
+            try:
+                widgets = list(walk(root.selection_host))
+                select_all = [w for w in widgets if w.winfo_class() == 'Checkbutton'
+                              and w.cget('text') == '전체 선택']
+                self.assertEqual(len(select_all), 2)
+                select_all[0].invoke()          # 2024년 전체 선택
+                next(w for w in widgets if w.winfo_class() == 'TButton'
+                     and w.cget('text') == '선택 항목 발급').invoke()
+            except Exception as exc:
+                errors.append(exc)
+                root.stop_event.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        root.after(0, thread.start)
+        root.after(300, choose)
+        timeout = root.after(5000, lambda: (errors.append(TimeoutError()),
+                                          root.stop_event.set(), root.quit()))
+        try:
+            root.mainloop()
+            root.after_cancel(timeout)
+            thread.join(timeout=1)
+            self.assertEqual(errors, [])
+            self.assertEqual(results, items[:2])
         finally:
             root.destroy()
 

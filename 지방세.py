@@ -60,15 +60,14 @@ WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문�
 # 비밀번호 보안 저장 (Windows DPAPI)  -> config.json 에는 암호문만 저장됨
 # ----------------------------------------------------------------------------
 def _protect(text: str) -> str:
-    try:
-        import win32crypt  # pywin32
-        blob = win32crypt.CryptProtectData(text.encode("utf-8"), "wetax", None, None, None, 0)
-        return "dpapi:" + base64.b64encode(blob).decode()
-    except Exception:
-        return "b64:" + base64.b64encode(text.encode("utf-8")).decode()
+    """DPAPI 암호문을 돌려준다. 암호화할 수 없으면 예외를 올린다(평문 저장 금지)."""
+    import win32crypt  # pywin32
+    blob = win32crypt.CryptProtectData(text.encode("utf-8"), "wetax", None, None, None, 0)
+    return "dpapi:" + base64.b64encode(blob).decode()
 
 
 def _unprotect(token: str) -> str:
+    """저장된 값을 복호화한다. 예전 버전이 남긴 b64:/접두사 없는 값도 읽는다."""
     if token.startswith("dpapi:"):
         import win32crypt
         raw = base64.b64decode(token[6:])
@@ -952,6 +951,7 @@ class App(tk.Tk):
                 self.pw_var.set(_unprotect(self.cfg["cert_password"]))
             except Exception:
                 pass
+            self._migrate_legacy_password()
 
         step_row = ttk.Frame(frm)
         step_row.grid(row=6, column=1, sticky="w", pady=2)
@@ -993,6 +993,22 @@ class App(tk.Tk):
         self._show_selection_status(
             "과세내역을 조회하면 이곳에 연도별 발급 항목이 표시됩니다."
         )
+
+    def _migrate_legacy_password(self):
+        """예전 버전이 평문에 가깝게(b64:/접두사 없음) 저장한 비밀번호를 없앤다.
+        DPAPI로 다시 암호화할 수 있으면 바꿔 쓰고, 안 되면 저장값을 지운다."""
+        token = self.cfg.get("cert_password", "")
+        if not token or token.startswith("dpapi:"):
+            return
+        pw = self.pw_var.get()
+        try:
+            if not pw:
+                raise ValueError("empty")
+            self.cfg["cert_password"] = _protect(pw)
+        except Exception:
+            self.cfg.pop("cert_password", None)
+            self.save_pw_var.set(False)
+        save_config(self.cfg)
 
     def _sync_name_ime(self, event=None):
         sync_composition_font(self.name_entry, self.ui_font)
@@ -1077,7 +1093,18 @@ class App(tk.Tk):
 
         # 비밀번호만 저장 (이름/주민번호는 저장하지 않음)
         if self.save_pw_var.get():
-            self.cfg["cert_password"] = _protect(pw)
+            try:
+                self.cfg["cert_password"] = _protect(pw)
+            except Exception as exc:
+                # 암호화할 수 없으면 저장하지 않는다. 평문·인코딩 저장은 금지.
+                self.cfg.pop("cert_password", None)
+                self.save_pw_var.set(False)
+                self.log(f"인증서 비밀번호를 암호화할 수 없어 저장하지 않았습니다: {exc}")
+                messagebox.showwarning(
+                    "비밀번호 저장 안 함",
+                    "인증서 비밀번호를 암호화할 수 없어 저장하지 않았습니다.\n"
+                    "(pywin32 설치 확인: py -3.12 -m pip install pywin32)\n\n"
+                    "이번 실행은 입력한 비밀번호로 계속 진행합니다.")
         else:
             self.cfg.pop("cert_password", None)
         save_config(self.cfg)

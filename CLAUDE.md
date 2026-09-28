@@ -44,7 +44,7 @@
 - 항상: `docs/standards.md`, `docs/engineering-notes.md`, 건드리는 곳이 `wetax/`면 `wetax/AGENTS.md`.
 - 발급·신청내역·PDF 출력(`issue_selected`, `_read_application_rows`, `_find_submitted_row`, `print_certificate`)을 고치기 전: `docs/business-rules.md` "발급 규칙", `docs/tracking/decisions/0005-*`, `0006-*`, `0008-*`, 그리고 `tests/test_issuance.py`의 해당 테스트.
 - 일괄 처리(여러 고객 엑셀 업로드)를 만들기 전: `docs/tracking/status.md` 남은 일 "여러 고객 일괄 처리", `docs/business-rules.md` 전체, 결정 `0001`(서식 행 추가는 현재 방식 확장 필요), `0004`(순차 처리), `0005`(고객별 기준선).
-- 비밀번호 저장·config·임시 파일을 고치기 전: `docs/security.md` "비밀번호 관리"와 "임시 위임자 엑셀", `docs/tracking/status.md` 남은 일 "인증서 비밀번호 평문 저장 차단".
+- 비밀번호 저장·config·임시 파일을 고치기 전: `docs/security.md` "비밀번호 관리"와 "임시 위임자 엑셀", 결정 `0007-*`.
 - 위택스 화면 선택자가 안 맞아 멈출 때: `docs/engineering-notes.md` "위택스 화면"과 끝의 체크리스트.
 - CAPTCHA 인식이 안 될 때: `docs/engineering-notes.md` "CAPTCHA", `logs/captcha_debug_last.png`.
 - 스레드·중지·브라우저 재사용을 고치기 전: `docs/architecture.md` "스레드 경계", 결정 `0004`.

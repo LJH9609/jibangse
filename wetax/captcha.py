@@ -29,6 +29,7 @@ env vars:
   CAPTCHA_DEBUG_DIR: 마지막 캡처 이미지를 저장할 폴더(default: <현재 폴더>/logs)
 """
 import base64
+import inspect
 import logging
 import os
 import threading
@@ -92,6 +93,37 @@ def is_valid_answer(answer: Optional[str]) -> bool:
     if length > 0:
         return len(answer) == length
     return 4 <= len(answer) <= 8
+
+
+class _StopSignal(BaseException):
+    """풀이 중 중지 요청. 풀이 수단의 `except Exception`에 먹히지 않도록 BaseException이다."""
+
+    def __init__(self, original: BaseException):
+        super().__init__(original)
+        self.original = original
+
+
+def _guard_stop(check_stop):
+    """check_stop이 던진 예외를 _StopSignal로 감싸 풀이기 밖까지 올려 보낸다."""
+    def guarded():
+        if check_stop is None:
+            return
+        try:
+            check_stop()
+        except Exception as e:
+            raise _StopSignal(e)
+    return guarded
+
+
+def _sleep(seconds: float, check_stop) -> None:
+    """중지 요청에 0.25초 안에 반응하며 기다린다."""
+    deadline = time.time() + seconds
+    while True:
+        check_stop()
+        left = deadline - time.time()
+        if left <= 0:
+            return
+        time.sleep(min(0.25, left))
 
 
 # ----------------------------------------------------------------------------
@@ -193,7 +225,7 @@ class TwoCaptchaMethod(CaptchaMethod):
     def __init__(self, api_key: Optional[str] = None, timeout: int = 20, retry: int = 3):
         super().__init__(timeout, retry)
         self.api_key = api_key or os.getenv("TWOCAPTCHA_API_KEY", "")
-        self.base_url = "http://2captcha.com"
+        self.base_url = "https://2captcha.com"
         try:
             import requests
             self.requests = requests
@@ -203,7 +235,8 @@ class TwoCaptchaMethod(CaptchaMethod):
     def is_available(self) -> bool:
         return bool(self.api_key and self.requests)
 
-    def solve(self, image_data: bytes) -> Optional[str]:
+    def solve(self, image_data: bytes, check_stop=None) -> Optional[str]:
+        check_stop = check_stop or (lambda: None)
         if not self.is_available():
             logger.warning("2CAPTCHA: API 키가 없습니다")
             return None
@@ -223,6 +256,7 @@ class TwoCaptchaMethod(CaptchaMethod):
             extra["max_len"] = length
 
         for attempt in range(self.retry):
+            check_stop()
             try:
                 upload_response = self.requests.post(
                     f"{self.base_url}/api/upload",
@@ -247,7 +281,7 @@ class TwoCaptchaMethod(CaptchaMethod):
 
                 deadline = time.time() + self.timeout
                 while time.time() < deadline:
-                    time.sleep(3)  # 2CAPTCHA 권장: 3초 후 폴링
+                    _sleep(3, check_stop)  # 2CAPTCHA 권장: 3초 후 폴링
 
                     poll_response = self.requests.get(
                         f"{self.base_url}/api/res",
@@ -513,15 +547,28 @@ class CaptchaSolver:
         if not any(m.is_available() for m in self.methods):
             logger.warning("사용 가능한 CAPTCHA 자동 풀이 방법이 없습니다")
 
-    def solve(self, image_data: bytes) -> Optional[str]:
-        """첫 번째로 형식에 맞는 답을 낸 방법의 결과를 돌려준다. 모두 실패하면 None."""
+    def solve(self, image_data: bytes, check_stop=None) -> Optional[str]:
+        """첫 번째로 형식에 맞는 답을 낸 방법의 결과를 돌려준다. 모두 실패하면 None.
+
+        check_stop이 예외를 던지면(중지 요청) 풀이를 멈추고 그 예외를 그대로 올린다."""
+        guarded = _guard_stop(check_stop)
+        try:
+            return self._solve(image_data, guarded)
+        except _StopSignal as stop:
+            raise stop.original
+
+    def _solve(self, image_data: bytes, check_stop) -> Optional[str]:
         for method in self.methods:
+            check_stop()
             if not method.is_available():
                 logger.debug(f"{method.name} 미사용")
                 continue
             logger.info(f"{method.name} 시도 중...")
+            kwargs = {}
+            if "check_stop" in inspect.signature(method.solve).parameters:
+                kwargs["check_stop"] = check_stop
             try:
-                answer = method.solve(image_data)
+                answer = method.solve(image_data, **kwargs)
                 if is_valid_answer(answer):
                     logger.info(f"{method.name} 성공: {answer}")
                     return answer

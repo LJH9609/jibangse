@@ -23,8 +23,9 @@
 - OCR·requests·PIL·numpy는 함수/생성자 안에서 import하고 ImportError면 `is_available() == False`. 설치 안 된 PC에서도 패키지 import가 성공해야 한다.
 - `solve_and_fill_captcha`는 매 시도와 대기마다 `check_stop()`을 부르고, 그 예외를 삼키지 않는다. 등록한 dialog 리스너는 `finally`에서 뗀다. 최대 시도 횟수를 넘겨 돌지 않는다.
 - 오답 알림은 메인과 모든 iframe에서 찾아 닫는다(입력은 iframe, 알림은 부모일 수 있다).
-- [확인] 찾기는 입력칸 조상 방향(6단계까지) 가장 가까운 확인·조회·검색·입력·확인하기·검증 버튼이 우선이다. 새로고침·음성·닫기·취소는 절대 누르지 않는다. 조상에서 못 찾으면 화면 전체에서 글자가 정확히 "확인"인 버튼을 누르고, 그것도 없으면 Enter — 이 전체 화면 대체 경로는 발급신청 화면의 다른 [확인]을 누를 위험이 있어, 넓히지 말고 가능하면 좁힌다.
-- 풀이기(`CaptchaSolver.solve`)는 중지 신호를 모른다. 2CAPTCHA는 한 건에 최대 1분 이상 걸릴 수 있어 그동안 중지가 늦다. 풀이 수단에 긴 대기를 추가할 때 이 점을 악화시키지 않는다.
+- [확인] 찾기는 입력칸 조상 방향(6단계까지) 가장 가까운 확인·조회·검색·입력·확인하기·검증 버튼이 우선이다. 새로고침·음성·닫기·취소는 절대 누르지 않는다. 조상에서 못 찾으면 버튼을 누르지 않고 Enter를 친다. 화면 전체에서 "확인" 버튼을 찾는 대체 경로는 발급신청 화면의 다른 [확인]을 누를 수 있어 없앴다 — 다시 넣지 않는다.
+- `CaptchaSolver.solve(image_data, check_stop=None)`: 수단 사이와 2CAPTCHA 대기 중(0.25초마다) `check_stop`을 부르고, 그 예외를 삼키지 않고 원래 예외 그대로 올린다. 풀이 수단 안의 `except Exception`이 중지 예외를 먹지 않도록 내부에서는 `_StopSignal`(BaseException)로 감싼다. `check_stop` 인자를 받지 않는 수단도 그대로 동작해야 한다(시그니처를 보고 넘긴다).
+- 2CAPTCHA 주소는 `https://`만 쓴다.
 - `reexec_if_needed`: 이미 3.12, EXE로 굳힌 실행, `WETAX_NO_REEXEC` 설정 중 하나면 아무것도 안 한다. 자식 프로세스에는 `WETAX_NO_REEXEC=1`을 넣는다. 3.12를 못 찾거나 재실행이 실패하면 종료하지 않고 현재 인터프리터로 돌아간다.
 - `get_solver`는 잠금 아래에서 한 번만 풀이기를 만든다(OCR 초기화가 1~2분).
 
@@ -38,8 +39,8 @@
 
 ## 테스트
 
-- `tests/test_captcha.py`: 정답 정규화(헷갈리는 글자 보정), 6자리 형식, 투명 배경 합성, 선 제거, 확대, 디버그 저장, 첫 유효 답 선택, 실제 위택스 캡처(`tests/fixtures/wetax_captcha/<정답>.png`) 인식률 — 6장 중 4장 이상.
-- `tests/test_captcha_browser.py`: 로컬 HTML로 위택스 마크업 재현. 이미지 재다운로드 금지, id 없는 화면의 대체 탐색, iframe 안 CAPTCHA, 새로고침 후 새 src 대기, [확인] 버튼 우선순위와 새로고침/음성 제외, 레이어 알림 닫기, 오답 시 재시도, 6자리 아닌 답 거부, iframe 입력 + 부모 알림, 수단 없음 → `False`.
+- `tests/test_captcha.py`: 정답 정규화(헷갈리는 글자 보정), 6자리 형식, 투명 배경 합성, 선 제거, 확대, 디버그 저장, 첫 유효 답 선택, 2CAPTCHA https 사용, 2CAPTCHA 대기 중 중지가 2초 안에 전달됨, `check_stop` 없는 수단 호환, 실제 위택스 캡처(`tests/fixtures/wetax_captcha/<정답>.png`) 인식률 — 6장 중 4장 이상.
+- `tests/test_captcha_browser.py`: 로컬 HTML로 위택스 마크업 재현. 이미지 재다운로드 금지, id 없는 화면의 대체 탐색, iframe 안 CAPTCHA, 새로고침 후 새 src 대기, [확인] 버튼 우선순위와 새로고침/음성 제외, 화면의 다른 [확인]은 누르지 않고 Enter, 풀이 중 중지 전달, 레이어 알림 닫기, 오답 시 재시도, 6자리 아닌 답 거부, iframe 입력 + 부모 알림, 수단 없음 → `False`.
 - `tests/test_python_launcher.py`: 가드 환경변수·EXE·이미 3.12면 무동작, 찾은 인터프리터로 재실행 후 자식 종료 코드로 종료, 3.12 없으면 계속, 실제 3.14→3.12 재실행.
 - `tests/test_ime.py`: 여러 배율에서 IME 글꼴 높이·이름이 Tk 글꼴과 같은지 실제 API로 다시 읽어 확인.
 - 추가 테스트도 위택스·2CAPTCHA에 접속하지 않는다. 실제 캡처를 fixture로 넣을 때는 파일 이름을 정답으로 짓는다.

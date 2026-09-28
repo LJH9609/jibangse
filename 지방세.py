@@ -154,6 +154,11 @@ class StopRequested(Exception):
     pass
 
 
+class SelectionNotRetained(RuntimeError):
+    """위택스가 다른 연도를 검색하는 동안 앞 연도의 체크를 유지하지 않았다.
+    아직 제출 전이므로 연도별로 따로 신청해야 한다."""
+
+
 class WetaxBot:
     def __init__(self, log, cert_password: str, cert_index: int = 1, stop_event=None):
         self.log = log
@@ -484,6 +489,7 @@ class WetaxBot:
 
         # 위택스 이벤트 핸들러가 선택 상태를 갱신할 짧은 시간을 허용한다.
         for _ in range(10):
+            self.check_stop()
             if selected_radio.is_checked():
                 break
             page.wait_for_timeout(100)
@@ -555,13 +561,22 @@ class WetaxBot:
 
     def query_tax_items(self, name, rrn, years, wait_captcha):
         """조회 화면을 복구해 최대 3회 시도한다. 등록/발급은 반복하지 않는다."""
+        def query():
+            self.open_target_search(name, rrn, wait_captcha)
+            return self.collect_tax_items(years)
+        return self._retry_query(query)
+
+    def reopen_target_search(self, name, rrn, wait_captcha):
+        """새 신청을 위해 발급신청 화면부터 조회 팝업까지 다시 연다(최대 3회)."""
+        self._retry_query(lambda: self.open_target_search(name, rrn, wait_captcha))
+
+    def _retry_query(self, action):
         from playwright.sync_api import Error as BrowserError
 
         for attempt in range(1, 4):
             self.check_stop()
             try:
-                self.open_target_search(name, rrn, wait_captcha)
-                return self.collect_tax_items(years)
+                return action()
             except StopRequested:
                 raise
             except (BrowserError, RuntimeError) as exc:
@@ -617,6 +632,9 @@ class WetaxBot:
                 raise RuntimeError(f"{y}년 실제 체크 결과가 선택 항목과 달라 발급을 중단했습니다.")
             self.log(f"{y}년 {len(keys)}건 체크")
 
+        if len(by_year) > 1:
+            self._verify_selection_retained(by_year)
+
         self.check_stop()
         # 제출 전에 기존 신청번호를 확보한다. 신청 화면은 그대로 유지한다.
         history_page = self.ctx.new_page()
@@ -648,6 +666,18 @@ class WetaxBot:
             msg = self.last_dialog or "신청내역 화면으로 이동하지 않았습니다."
             raise RuntimeError(f"제출 실패: {msg}")
         self.log("발급 신청 완료 (문서발급 신청내역)")
+
+    def _verify_selection_retained(self, by_year):
+        """모든 연도를 체크한 뒤 연도마다 다시 검색해, 앞서 한 체크가 남아 있는지 본다.
+        하나라도 사라졌으면 한 번에 신청할 때 빠지는 항목이 생기므로 제출하지 않는다."""
+        for y, keys in sorted(by_year.items()):
+            self.check_stop()
+            rows = self.search_year(y)
+            if {r["key"] for r in rows if r["checked"]} != keys:
+                self.log(f"{y}년 체크가 다른 연도 검색 뒤 유지되지 않았습니다.")
+                raise SelectionNotRetained(
+                    "위택스가 연도 간 선택을 유지하지 않아 한 번에 신청할 수 없습니다.")
+        self.log(f"{len(by_year)}개 연도의 체크가 모두 유지됨 - 한 번에 신청합니다.")
 
     def _wait_application_rows(self, page):
         # 첫 table은 숨은 안내 표일 수 있다. 실제 내역의 행 데이터가 준비될 때까지 기다린다.
@@ -754,7 +784,7 @@ class WetaxBot:
             self.page.wait_for_timeout(500)
         raise RuntimeError("신청은 제출됐지만 새 신청번호를 확인하지 못했습니다. 재신청 전에 신청내역을 확인해 주세요.")
 
-    def print_certificate(self, name: str) -> Path:
+    def print_certificate(self, name: str, label: str = "") -> Path:
         """제출 전후 신청번호를 대조한 새 신청의 PDF만 저장한다."""
         page = self.page
         if "G010401M91" not in page.url:
@@ -819,7 +849,8 @@ class WetaxBot:
 
         OUT_DIR.mkdir(exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out = OUT_DIR / f"지방세과세증명서_{name}_{stamp}.pdf"
+        suffix = f"_{label}" if label else ""
+        out = OUT_DIR / f"지방세과세증명서_{name}{suffix}_{stamp}.pdf"
         out.write_bytes(data)
         self.log(f"PDF 저장: {out}")
         try:
@@ -1288,6 +1319,7 @@ class App(tk.Tk):
         return self.bot
 
     def _worker(self, name, rrn, pw, cert_index):
+        pdfs = []
         try:
             if self.do_issue_var.get():
                 # OCR 모델 초기화가 느리므로 로그인/위임 단계 동안 백그라운드에서 미리 준비한다
@@ -1299,7 +1331,6 @@ class App(tk.Tk):
                 self._register_with_temporary_excel(bot, name, rrn)
             else:
                 self.log("3단계(위임자 등록) 건너뜀")
-            pdf = None
             if self.do_issue_var.get():
                 items = bot.query_tax_items(name, rrn, self.years, self._ask_captcha)
                 if not items:
@@ -1307,21 +1338,24 @@ class App(tk.Tk):
                 selected = self._choose_items(items)
                 if not selected:
                     raise StopRequested()
-                bot.issue_selected(selected)
-                pdf = bot.print_certificate(name)
+                self._issue(bot, name, rrn, selected, pdfs)
             self.log("완료. 브라우저는 열어 둡니다. 다시 실행하면 이어서 사용합니다.")
             msg = "절차가 끝났습니다."
-            if pdf:
-                msg += f"\n\nPDF 저장 위치:\n{pdf}"
-                try:
-                    os.startfile(pdf)
-                except Exception:
-                    pass
+            if pdfs:
+                msg += "\n\nPDF 저장 위치:\n" + "\n".join(str(p) for p in pdfs)
+                for pdf in pdfs:
+                    try:
+                        os.startfile(pdf)
+                    except Exception:
+                        pass
             self.after(0, lambda: messagebox.showinfo("완료", msg))
         except StopRequested:
             self.log("중지되었습니다. 브라우저는 열어 둡니다.")
         except Exception as e:
             error_message = str(e)
+            if pdfs:
+                # 연도별 신청 도중 멈췄으면 이미 발급된 연도를 알려 중복 재신청을 막는다.
+                error_message += "\n\n이미 발급·저장된 PDF:\n" + "\n".join(str(p) for p in pdfs)
             self.log(f"오류: {error_message}")
             self.after(
                 0,
@@ -1330,6 +1364,22 @@ class App(tk.Tk):
         finally:
             self.after(0, lambda: (self.run_btn.configure(state="normal"),
                                    self.stop_btn.configure(state="disabled")))
+
+    def _issue(self, bot, name, rrn, selected, pdfs):
+        """한 번에 신청한다. 위택스가 연도 간 체크를 유지하지 않으면
+        빠지는 항목이 없도록 연도마다 새 화면에서 따로 신청한다."""
+        try:
+            bot.issue_selected(selected)
+        except SelectionNotRetained:
+            self.log("연도별로 따로 신청합니다.")
+        else:
+            pdfs.append(bot.print_certificate(name))
+            return
+        for year in sorted({it["year"] for it in selected}):
+            # 앞서 한 체크가 화면 밖에 남아 있을 수 있으므로 매번 화면을 새로 연다.
+            bot.reopen_target_search(name, rrn, self._ask_captcha)
+            bot.issue_selected([it for it in selected if it["year"] == year])
+            pdfs.append(bot.print_certificate(name, f"{year}년"))
 
     def _register_with_temporary_excel(self, bot, name, rrn):
         self.log("2단계: 엑셀 생성")

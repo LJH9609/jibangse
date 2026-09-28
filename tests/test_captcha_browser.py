@@ -50,7 +50,7 @@ def _captcha_html(answer=_ANSWER, img_src=f"data:image/png;base64,{_PNG_B64}", r
 def _fake_solver(answer):
     return type("Solver", (), {
         "get_available_methods": lambda self: ["Fake"],
-        "solve": lambda self, image_data: answer,
+        "solve": lambda self, image_data, check_stop=None: answer,
     })()
 
 
@@ -169,6 +169,35 @@ class CaptchaBrowserTests(unittest.TestCase):
         loc.fill(_ANSWER)
         cb.click_captcha_confirm(self.page, loc)   # falls back to Enter, must not "refresh"
         self.assertIsNone(self.page.evaluate("window.__refreshes"))
+
+    def test_confirm_never_clicks_unrelated_confirm_button_elsewhere_on_page(self):
+        # 발급신청 화면의 다른 [확인](예: 발급 확인)을 CAPTCHA 확인으로 착각하면 안 된다.
+        html = _captcha_html().replace('id="btnConfirm"', 'id="btnConfirm" style="display:none"')
+        self.page.set_content(html + "<button id='issue' onclick='window.__issued=true'>확인</button>")
+        loc = cb.find_captcha_input(self.page)
+        loc.fill(_ANSWER)
+        self.assertTrue(cb.click_captcha_confirm(self.page, loc))   # Enter 로 대신한다
+        self.assertIsNone(self.page.evaluate("window.__issued"))
+
+    def test_stop_request_during_solving_is_propagated(self):
+        class Stop(Exception):
+            pass
+
+        solver = type("Solver", (), {
+            "get_available_methods": lambda self: ["Fake"],
+            "solve": lambda self, image_data, check_stop=None: check_stop(),
+        })()
+        with patch.object(cb, "get_solver", return_value=solver):
+            calls = []
+
+            def stop_on_solve():
+                calls.append(1)
+                if len(calls) > 1:   # 시도 시작 확인은 통과, 풀이 중에 중지
+                    raise Stop()
+
+            with self.assertRaises(Stop):
+                cb.solve_and_fill_captcha(self.page, check_success=lambda: False,
+                                          log=lambda *_: None, check_stop=stop_on_solve)
 
     def test_dismiss_alert_layer_closes_wetax_popup_and_returns_message(self):
         self.page.evaluate("""() => {

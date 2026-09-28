@@ -146,6 +146,7 @@ class SearchRetryTests(unittest.TestCase):
         self.bot.ctx = Mock(pages=[])
         self.bot.open_target_search.side_effect = [RuntimeError('temporary'), None]
         app._ensure_bot.return_value = self.bot
+        app._issue.side_effect = lambda *args: APP.App._issue(app, *args)
         with patch.object(APP.threading, 'Thread'):
             APP.App._worker(app, '테스트', '000000-0000000', '', 1)
         app._register_with_temporary_excel.assert_called_once()
@@ -287,6 +288,87 @@ class IssuanceTests(unittest.TestCase):
     def test_missing_baseline_stops(self):
         with self.assertRaises(RuntimeError):
             self.bot._find_submitted_row('Test User')
+
+
+class MultiYearIssuanceTests(unittest.TestCase):
+    """여러 연도를 한 번에 신청하되 위택스가 앞 연도 체크를 잃으면 제출하지 않는다."""
+
+    def setUp(self):
+        self.bot = APP.WetaxBot(Mock(), '', stop_event=threading.Event())
+        self.bot.page = Mock()
+        self.bot.ctx = Mock()
+        self.initial = [dict(key='A', idx=0, checked=False)]
+        self.checked = [dict(key='A', idx=0, checked=True)]
+        self.bot._read_search_rows = Mock(return_value=self.checked)
+        self.bot._read_application_rows = Mock(return_value=[
+            dict(request_id='old', cells=['old', 'Test User'])])
+        self.selected = [dict(year=2024, key='A'), dict(year=2025, key='A')]
+
+    def submitted(self):
+        return '#btnTxtCtfdIssu' in [c.args[0] for c in self.bot.page.click.call_args_list]
+
+    def test_retained_selection_submits_once(self):
+        # 첫 검색은 체크 전, 재확인 검색에서는 앞서 한 체크가 그대로 보인다.
+        self.bot.search_year = Mock(side_effect=[self.initial, self.initial,
+                                                 self.checked, self.checked])
+        self.bot.issue_selected(self.selected)
+        self.assertEqual([c.args[0] for c in self.bot.search_year.call_args_list],
+                         [2024, 2025, 2024, 2025])
+        self.assertEqual([c.args[0] for c in self.bot.page.click.call_args_list].count(
+            '#btnTxtCtfdIssu'), 1)
+
+    def test_lost_selection_is_never_submitted(self):
+        self.bot.search_year = Mock(side_effect=[self.initial, self.initial,
+                                                 self.initial, self.checked])
+        with self.assertRaises(APP.SelectionNotRetained):
+            self.bot.issue_selected(self.selected)
+        self.assertFalse(self.submitted())
+        self.bot.ctx.new_page.assert_not_called()
+
+    def test_single_year_skips_retention_check(self):
+        self.bot.search_year = Mock(return_value=self.initial)
+        self.bot.issue_selected(self.selected[:1])
+        self.assertEqual(self.bot.search_year.call_count, 1)
+        self.assertTrue(self.submitted())
+
+    def test_retained_path_prints_one_pdf(self):
+        app, bot, pdfs = Mock(), Mock(), []
+        bot.print_certificate.return_value = Path('one.pdf')
+        APP.App._issue(app, bot, 'Test User', '000000-0000000', self.selected, pdfs)
+        bot.issue_selected.assert_called_once_with(self.selected)
+        bot.reopen_target_search.assert_not_called()
+        self.assertEqual(pdfs, [Path('one.pdf')])
+
+    def test_fallback_issues_each_year_on_a_fresh_screen(self):
+        app, bot, pdfs = Mock(), Mock(), []
+        bot.issue_selected.side_effect = [APP.SelectionNotRetained('lost'), None, None]
+        bot.print_certificate.side_effect = lambda name, label='': Path(f'{label}.pdf')
+        APP.App._issue(app, bot, 'Test User', '000000-0000000', self.selected, pdfs)
+        self.assertEqual(bot.reopen_target_search.call_count, 2)
+        self.assertEqual([c.args[0] for c in bot.issue_selected.call_args_list[1:]],
+                         [[self.selected[0]], [self.selected[1]]])
+        self.assertEqual(pdfs, [Path('2024년.pdf'), Path('2025년.pdf')])
+
+    def test_partial_fallback_failure_reports_saved_pdfs(self):
+        app = Mock()
+        app.years = [2024, 2025]
+        app.do_delegate_var.get.return_value = False
+        app._choose_items.return_value = self.selected
+        bot = Mock()
+        bot.query_tax_items.return_value = self.selected
+        app._ensure_bot.return_value = bot
+
+        def issue(bot_, name, rrn, selected, pdfs):
+            pdfs.append(Path('2024년.pdf'))
+            raise RuntimeError('2025 failed')
+
+        app._issue.side_effect = issue
+        app.after.side_effect = lambda delay, callback: callback()
+        with patch.object(APP.threading, 'Thread'), patch.object(APP.messagebox, 'showerror') as error:
+            APP.App._worker(app, 'Test User', '000000-0000000', '', 1)
+        message = error.call_args.args[1]
+        self.assertIn('2025 failed', message)
+        self.assertIn('2024년.pdf', message)
 
 
 class ApplicationTableTests(unittest.TestCase):

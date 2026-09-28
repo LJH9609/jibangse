@@ -9,3 +9,4 @@
 | [0005](0005-request-id-baseline.md) | 새 신청은 제출 전후 민원 ID 차이로만 찾는다 | 확정 |
 | [0006](0006-retry-query-only.md) | 재시도는 조회 단계만, 등록·제출은 하지 않는다 | 확정 |
 | [0007](0007-password-dpapi-only.md) | 인증서 비밀번호는 DPAPI 암호문으로만 저장한다 | 확정, 코드 반영 전 |
+| [0008](0008-multi-year-verify-then-split.md) | 여러 연도는 체크 유지를 확인한 뒤 한 번에 신청, 안 되면 연도별 신청 | 확정 |

@@ -172,8 +172,8 @@ _JS_CLICK_REFRESH_HEURISTIC = r"""
 """
 
 # 입력칸(마킹된 요소)에서 조상 방향으로 올라가며 가장 가까운 [확인]/[조회]/[검색] 버튼을
-# 누른다. 새로고침/음성듣기 버튼은 제외한다. 조상에서 못 찾으면 화면에 보이는
-# 글자가 정확히 '확인'인 버튼을 마지막으로 시도한다.
+# 누른다. 새로고침/음성듣기 버튼은 제외한다. 조상에서 못 찾으면 버튼을 누르지 않는다
+# (화면 전체에서 '확인'을 찾으면 발급신청 화면의 다른 버튼을 누를 수 있다).
 _JS_CLICK_CONFIRM = r"""
 () => {
     const attr = 'data-wetax-captcha-target';
@@ -191,8 +191,6 @@ _JS_CLICK_CONFIRM = r"""
             node = node.parentElement;
         }
     }
-    const exact = buttons(document).find(b => visible(b) && label(b) === '확인');
-    if (exact) { exact.click(); return 'global'; }
     return null;
 }
 """
@@ -485,7 +483,7 @@ def solve_and_fill_captcha(page, check_success: Callable[[], bool],
                 _retry("CAPTCHA 이미지를 찾지 못했습니다", attempt, scope)
                 continue
 
-            answer = solver.solve(image_data)
+            answer = solver.solve(image_data, check_stop=check_stop)
             if not _looks_like_answer(answer):
                 _retry(f"CAPTCHA 인식 실패/이상값 '{answer}'", attempt, scope)
                 continue

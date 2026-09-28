@@ -7,7 +7,7 @@ import sys
 import unittest
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -97,6 +97,53 @@ class SolverSelectionTests(unittest.TestCase):
             self.assertEqual(solver.solve(b""), "615678")
             solver.methods = [Bad()]
             self.assertIsNone(solver.solve(b""))
+
+
+class StopDuringSolveTests(unittest.TestCase):
+    class Stop(Exception):
+        pass
+
+    def _two_captcha(self):
+        method = captcha.TwoCaptchaMethod(api_key="test-key", timeout=20, retry=3)
+        response = Mock()
+        response.json.return_value = {"status": 1, "request": "ID1"}
+        method.requests = Mock()
+        method.requests.post.return_value = response
+        method.requests.get.side_effect = AssertionError("polling must not start after stop")
+        return method
+
+    def test_two_captcha_uses_https(self):
+        self.assertTrue(captcha.TwoCaptchaMethod(api_key="k").base_url.startswith("https://"))
+
+    def test_stop_interrupts_two_captcha_wait_quickly(self):
+        import time
+        method = self._two_captcha()
+        start = time.time()
+        calls = []
+
+        def check_stop():
+            calls.append(1)
+            if len(calls) > 3:
+                raise self.Stop()
+
+        with patch.dict(os.environ, {"CAPTCHA_METHOD": "none"}):
+            solver = captcha.CaptchaSolver()
+        solver.methods = [method]
+        with self.assertRaises(self.Stop):
+            solver.solve(b"not-an-image", check_stop=check_stop)
+        self.assertLess(time.time() - start, 2)
+        method.requests.get.assert_not_called()
+
+    def test_methods_without_stop_parameter_still_work(self):
+        class Plain(captcha.CaptchaMethod):
+            def is_available(self): return True
+            def solve(self, image_data): return "615678"
+
+        with patch.dict(os.environ, {"CAPTCHA_METHOD": "none", "CAPTCHA_DIGITS_ONLY": "1",
+                                     "CAPTCHA_ANSWER_LENGTH": "6"}):
+            solver = captcha.CaptchaSolver()
+            solver.methods = [Plain()]
+            self.assertEqual(solver.solve(b"", check_stop=lambda: None), "615678")
 
 
 @unittest.skipUnless(FIXTURES.exists(), "no real CAPTCHA fixtures")

@@ -1,0 +1,86 @@
+# 운영
+
+## 전제
+
+- Windows 10/11, 세무사 본인 PC.
+- Google Chrome 설치(없으면 내장 Chromium으로 뜨지만 인증서 프로그램 호환이 안 될 수 있다).
+- 위택스 공동인증서 로그인에 필요한 인증서 보안 프로그램이 이 PC에 설치돼 있고, 세무사 공동인증서가 등록돼 있어야 한다.
+- Python 3.12 (Windows용 `py` 런처 포함). 다른 버전이 기본이어도 된다 — 3.12만 설치돼 있으면 프로그램이 알아서 3.12로 다시 뜬다.
+
+## 처음 설치 (순서대로)
+
+```powershell
+# 1) Python 3.12가 없으면 설치
+py install 3.12
+py -3.12 --version                      # 3.12.x 확인
+
+# 2) 필수 패키지 — 이것 없이는 실행 불가
+py -3.12 -m pip install playwright pywin32 pywinauto
+
+# 3) Playwright 브라우저 — 2) 이후에만 가능
+py -3.12 -m playwright install chromium
+
+# 4) (선택) CAPTCHA 로컬 자동 풀이 — 3.12에서만 설치된다
+py -3.12 -m pip install paddleocr paddlepaddle pillow numpy ddddocr
+
+# 5) (선택) 테스트 도구
+py -3.12 -m pip install pytest
+```
+
+PaddleOCR은 첫 풀이 때 모델을 내려받느라 1~2분 걸린다. 이후엔 캐시를 쓴다.
+
+2CAPTCHA를 쓰려면(유료, 어떤 Python 버전에서도 동작):
+
+```powershell
+py -3.12 -m pip install requests
+[Environment]::SetEnvironmentVariable("TWOCAPTCHA_API_KEY", "발급받은_키", "User")
+# 사용자 환경변수는 새로 연 터미널/탐색기부터 적용된다
+```
+
+## 실행
+
+```powershell
+py -3.12 지방세.py        # 또는 python 지방세.py, 더블클릭 — 모두 3.12로 다시 뜬다
+```
+
+EXE로 만들어 쓰지 않는다. 코드에 EXE 실행 시 경로 처리가 남아 있지만 현재 배포 방식은 스크립트 직접 실행이다.
+
+## 테스트
+
+```powershell
+py -3.12 -m pytest -q                         # 전체 (약 1~2분, OCR 실측 테스트 포함)
+py -3.12 -m pytest tests/test_captcha.py -q   # 로컬 OCR 설치 확인
+```
+
+- 반드시 3.12로 돌린다. 3.14로 돌리면 앱 모듈을 불러오는 순간 GUI가 뜬다.
+- 브라우저 테스트는 Playwright Chromium이 필요하다(설치 3단계).
+- OCR 실측 테스트는 OCR 엔진이 없으면 건너뛴다. IME 테스트는 Windows에서만 돈다.
+- 인터프리터 재실행 실측 테스트는 3.12와 다른 버전(3.13/3.14)이 둘 다 있어야 돌고, 아니면 건너뛴다.
+
+## 환경변수
+
+| 이름 | 기본 | 의미 |
+|---|---|---|
+| `TWOCAPTCHA_API_KEY` | 없음 | 있으면 2CAPTCHA를 첫 순서로 쓴다 |
+| `CAPTCHA_METHOD` | `auto` | `twocaptcha` / `paddleocr` / `ddddocr` / `auto`(2CAPTCHA→PaddleOCR→ddddocr) |
+| `CAPTCHA_TIMEOUT` | `20` | 2CAPTCHA 한 건 풀이 대기(초) |
+| `CAPTCHA_RETRY` | `3` | 2CAPTCHA 업로드 재시도 |
+| `CAPTCHA_ANSWER_LENGTH` | `6` | 정답 자릿수, `0`이면 4~8자 허용. 위택스는 6 |
+| `CAPTCHA_DIGITS_ONLY` | `1` | `0`이 아니면 숫자만 정답 |
+| `CAPTCHA_DEBUG_DIR` | `프로그램 폴더\logs` | 마지막 캡처 저장 위치. 앱이 시작 시 기본값을 넣는다 |
+| `WETAX_NO_REEXEC` | 없음 | 설정하면 3.12 재실행을 하지 않는다 |
+
+## 프로그램이 만드는 파일
+
+| 경로 | 내용 | 지워도 되나 |
+|---|---|---|
+| `config.json` | 연도 범위, 인증서 순번, (선택) 암호화된 비밀번호 | 됨 — 다음 실행 때 기본값으로 시작 |
+| `.browser_profile/` | 크롬 영구 프로필 | 앱을 닫은 뒤에만. 지우면 위택스 팝업·인증서 허용 설정을 다시 해야 한다 |
+| `output/` | 과세증명서 PDF, (잠깐) 임시 위임자 엑셀 | PDF는 세무사가 직접 관리. 남아 있는 `위임자등록_*.xlsx`는 삭제 실패분이므로 지운다 |
+| `logs/captcha_debug_last.png` | 마지막 CAPTCHA 캡처 | 됨 |
+
+앱의 [저장 폴더 열기]가 `output/`을 연다(없으면 만든다).
+
+## 배포
+
+없다. 세무사 본인 PC에서 저장소를 그대로 실행한다. 업데이트는 git으로 받는다.

@@ -10,3 +10,6 @@ logs/
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
+
+# 로컬 작업 공간
+.dryforge/

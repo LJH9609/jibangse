@@ -1,0 +1,11 @@
+# 결정 기록
+
+| 번호 | 결정 | 상태 |
+|---|---|---|
+| [0001](0001-template-zip-edit.md) | 위임자 서식은 zip 안의 공유 문자열만 바꿔 만든다 | 확정 |
+| [0002](0002-captcha-screenshot-chain.md) | CAPTCHA는 화면 캡처 + 여러 풀이 수단 순차 시도 + 사람 입력 폴백 | 확정 |
+| [0003](0003-python312-reexec.md) | 다른 버전으로 실행돼도 Python 3.12로 다시 띄운다 | 확정 |
+| [0004](0004-single-browser-thread.md) | 브라우저 전용 스레드 하나, 중지해도 브라우저 유지 | 확정 |
+| [0005](0005-request-id-baseline.md) | 새 신청은 제출 전후 민원 ID 차이로만 찾는다 | 확정 |
+| [0006](0006-retry-query-only.md) | 재시도는 조회 단계만, 등록·제출은 하지 않는다 | 확정 |
+| [0007](0007-password-dpapi-only.md) | 인증서 비밀번호는 DPAPI 암호문으로만 저장한다 | 확정, 코드 반영 전 |

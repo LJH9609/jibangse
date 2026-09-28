@@ -1,0 +1,61 @@
+# 시스템 구성
+
+Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. 서버·DB는 없고, 사람이 보는 화면(Tk)과 실제 크롬 브라우저(Playwright)를 함께 띄워 위택스(www.wetax.go.kr)를 대신 조작한다. 외부로 나가는 통신은 위택스(브라우저 경유)와, 설정했을 때만 2CAPTCHA API 두 곳이다.
+
+## 구성 요소와 의존 방향
+
+```
+지방세.py (앱)
+ ├─ 시작 시 → wetax.python_launcher   : 3.12가 아니면 3.12로 다시 실행하고 현재 프로세스 종료
+ ├─ App (Tk, 메인 스레드)             : 입력 폼·진행 로그·발급 항목 선택 표
+ │    ├─ → wetax.ime                  : 이름 칸 한글 조합 글꼴 크기 동기화 (imm32)
+ │    └─ 작업 큐(queue.Queue) ──→ 브라우저 스레드 1개
+ └─ WetaxBot (브라우저 스레드 전용)
+      ├─ → Playwright 영구 프로필 크롬 ──HTTPS──→ 위택스
+      ├─ → pywinauto/win32 ──→ "전자 서명 작성" 인증서 창 (별도 Windows 창)
+      └─ → wetax.captcha_browser ──→ wetax.captcha ──→ 2CAPTCHA(HTTP) / PaddleOCR / ddddocr
+```
+
+| 구성 요소 | 역할 | 의존 방향 |
+|---|---|---|
+| `지방세.py` `App` | 입력 검증, 설정 저장, 작업 투입, 선택 UI, 결과 알림, OCR 미리 적재 시작 | → WetaxBot, wetax.ime, wetax.captcha(`warm_up_solver`) |
+| `지방세.py` `WetaxBot` | 로그인·위임자 등록·조회·발급·PDF 추출 | → Playwright, win32, wetax.captcha_browser |
+| `지방세.py` 모듈 함수 | 서식 엑셀 생성, 주민번호 정규화, 비밀번호 암·복호화, config 입출력 | 없음 (파일·pywin32만) |
+| `wetax.captcha_browser` | 화면(메인+iframe)에서 CAPTCHA 찾기·캡처·입력·확인·오답 처리 | → wetax.captcha, Playwright 객체(인자로 받음) |
+| `wetax.captcha` | 이미지 bytes → 숫자 6자리 문자열 | → 2CAPTCHA/OCR 라이브러리 (모두 선택 설치) |
+| `wetax.python_launcher` | 인터프리터 버전 확인·재실행 | 없음 |
+| `wetax.ime` | Windows IME 조합창 글꼴 설정 | 없음 |
+
+`wetax/` 패키지는 `지방세.py`를 절대 참조하지 않는다. 앱이 패키지를 쓰는 한 방향뿐이다.
+
+## 스레드 경계
+
+- 메인 스레드: Tk만. 브라우저 객체를 만지지 않는다.
+- 브라우저 스레드: `_browser_loop`가 큐에서 `(이름, 주민번호, 비밀번호, 인증서순번)` 작업을 하나씩 꺼내 `_worker`로 처리한다. Playwright 동기 API는 만든 스레드에서만 쓸 수 있어서 브라우저를 소유한 이 스레드 하나가 앱 수명 내내 산다.
+- 경계를 넘는 것: 메인→브라우저는 큐 작업과 `stop_event`, 브라우저→메인은 `self.after(0, …)`로 예약한 콜백(로그 추가, 메시지 창, 선택 표 그리기)뿐. 선택 표 결과는 `threading.Event` + 공유 리스트로 돌려받는다.
+- 보조 스레드: `warm_up_solver`가 OCR 모델을 미리 적재한다(발급 단계를 켠 경우만).
+- 창을 닫으면 큐에 `None`을 넣어 루프를 끝내고 브라우저를 닫는다. 최대 5초 기다린 뒤 창을 파괴한다.
+
+## 대표 흐름: [실행] → PDF 저장
+
+1. `on_run`: 이름·주민번호(13자리)·비밀번호 필수 확인, 연도 범위 검증, config.json 저장, 작업 투입. 브라우저 스레드가 없으면 만든다.
+2. `_ensure_bot`: 이전 브라우저가 살아 있으면 비밀번호·순번만 갈아 끼워 재사용, 아니면 새 영구 프로필 크롬을 띄운다(설치된 Chrome 우선, 실패 시 내장 Chromium).
+3. `login`: 메인 → 이미 로그인됐으면 끝. 아니면 로그인 페이지 → 공동인증서 버튼 → 인증서 창에 순번 선택·비밀번호 입력·확인 → 최대 3분 동안 "로그아웃" 링크를 기다린다.
+4. (위임자 등록 선택 시) 서식 복사본 생성 → 위임자 등록 페이지에서 수임인 구분 "세무사"(`02`) → 업로드 → 위임자 검증 → 동의 체크 → 등록 → 임시 엑셀 삭제.
+5. (발급 선택 시) `query_tax_items`: 발급신청 페이지 → 위임자 목록 팝업(iframe `cmnPopup_dlgp`)에서 납세자 검색·선택 → [발급대상 조회] → CAPTCHA가 뜨면 자동 풀이, 실패 시 사람 입력 대기(최대 5분) → 관할 전국·세목 전체 → 연도마다 한 번씩 검색해 행 수집. 이 단계만 최대 3회 재시도.
+6. `_choose_items`: 메인 창 오른쪽에 연도별 표를 그리고 사용자의 체크를 기다린다.
+7. `issue_selected`: 연도별 재검색 → 선택 항목만 체크 → 실제 체크 상태 재확인 → 별도 탭에서 제출 전 신청번호 목록 확보 → 확인 → 출력 옵션 체크 → 제출 → 신청내역 화면 이동 확인.
+8. `print_certificate`: 신청내역에서 제출 전 목록에 없던 새 민원 ID 행을 정확히 하나 찾아 [출력] → 팝업의 pdf.js 뷰어(`viewer.jsp`)에서 PDF 원본 bytes를 꺼내 `output/`에 저장 → 파일을 연다.
+
+## 외부 시스템
+
+| 대상 | 쓰는 방식 | 바뀌면 깨지는 것 |
+|---|---|---|
+| 위택스 화면 | 고정 URL 5개 + 요소 id(`#anmQlfcCd`, `#btnVerifyDlgp`, `#ctpv`, `#tblListIssuDtcnInq` 등) + jQuery 행 데이터(`txpmNo`, `cvlcptId`) | 요소 id·행 데이터 이름 변경 시 해당 단계가 오류로 멈춤 |
+| 공동인증서 창 | 창 제목 "전자 서명 작성", ListBox/Edit/"확인" 버튼 구조 | 구조가 다르면 자동 입력 실패 → 사람이 직접 로그인 |
+| 2CAPTCHA | `http://2captcha.com/api/upload`, `/api/res` | 키 없으면 건너뜀 |
+| PaddleOCR / ddddocr | 로컬 모델 | 미설치면 건너뜀 |
+
+## 디스크 위치 (모두 프로그램 폴더 기준)
+
+프로그램 폴더는 스크립트가 있는 폴더(EXE로 굳힌 경우 실행 파일 폴더)다. `위임자등록서식.xlsx`(원본 서식, 커밋 대상), `output/`(PDF·임시 엑셀), `config.json`, `.browser_profile/`(크롬 영구 프로필), `logs/captcha_debug_last.png`.

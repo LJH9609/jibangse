@@ -1,0 +1,45 @@
+# wetax 패키지
+
+## 맡는 일
+
+- `captcha.py`: CAPTCHA 이미지 bytes → 정답 문자열. 전처리(흰 배경 합성, 유채색 선 제거, 확대), 풀이 수단(2CAPTCHA, PaddleOCR, ddddocr), 정답 형식 검사, 프로그램 전체 공유 풀이기(`get_solver`).
+- `captcha_browser.py`: Playwright page를 받아 화면(메인+모든 iframe)에서 CAPTCHA를 찾고, 캡처·입력·[확인]·오답 알림 닫기·새로고침을 반복하는 `solve_and_fill_captcha`.
+- `python_launcher.py`: 3.12가 아니면 3.12로 다시 실행.
+- `ime.py`: Tk 위젯의 Windows IME 조합 글꼴 맞추기.
+
+## 맡지 않는 일
+
+- 위택스 로그인·위임자 등록·조회·발급·PDF 추출 — 앱(`지방세.py`의 `WetaxBot`) 몫이다. 이 패키지에 위택스 업무 URL이나 발급 화면 선택자를 넣지 않는다.
+- 브라우저 띄우기·닫기, 스레드 관리, GUI 메시지 창.
+- 사람 입력 폴백 — `solve_and_fill_captcha`가 `False`를 돌려주면 호출자가 사람에게 요청한다.
+- `지방세.py` import 금지.
+
+## 지켜야 할 것
+
+- 정답 형식: 기본은 숫자 정확히 6자리. `is_valid_answer`를 통과하지 못한 값은 입력칸에 넣지 않는다. 풀이기 전체도 형식에 맞는 첫 답만 돌려준다.
+- CAPTCHA 이미지는 화면 요소 스크린샷(또는 `data:` URI, canvas `toDataURL`)으로만 얻는다. `img.src`를 HTTP로 다시 받는 코드는 금지 — 서버가 새 문제를 발급한다.
+- 투명 배경 이미지는 풀이 전에 반드시 흰 배경에 합성한다. 2CAPTCHA로 보낼 때도.
+- 외부로 보내는 것은 CAPTCHA 이미지뿐. 다른 화면 캡처나 페이지 내용을 보내지 않는다.
+- OCR·requests·PIL·numpy는 함수/생성자 안에서 import하고 ImportError면 `is_available() == False`. 설치 안 된 PC에서도 패키지 import가 성공해야 한다.
+- `solve_and_fill_captcha`는 매 시도와 대기마다 `check_stop()`을 부르고, 그 예외를 삼키지 않는다. 등록한 dialog 리스너는 `finally`에서 뗀다. 최대 시도 횟수를 넘겨 돌지 않는다.
+- 오답 알림은 메인과 모든 iframe에서 찾아 닫는다(입력은 iframe, 알림은 부모일 수 있다).
+- [확인] 찾기는 입력칸 조상 방향(6단계까지) 가장 가까운 확인·조회·검색·입력·확인하기·검증 버튼이 우선이다. 새로고침·음성·닫기·취소는 절대 누르지 않는다. 조상에서 못 찾으면 화면 전체에서 글자가 정확히 "확인"인 버튼을 누르고, 그것도 없으면 Enter — 이 전체 화면 대체 경로는 발급신청 화면의 다른 [확인]을 누를 위험이 있어, 넓히지 말고 가능하면 좁힌다.
+- 풀이기(`CaptchaSolver.solve`)는 중지 신호를 모른다. 2CAPTCHA는 한 건에 최대 1분 이상 걸릴 수 있어 그동안 중지가 늦다. 풀이 수단에 긴 대기를 추가할 때 이 점을 악화시키지 않는다.
+- `reexec_if_needed`: 이미 3.12, EXE로 굳힌 실행, `WETAX_NO_REEXEC` 설정 중 하나면 아무것도 안 한다. 자식 프로세스에는 `WETAX_NO_REEXEC=1`을 넣는다. 3.12를 못 찾거나 재실행이 실패하면 종료하지 않고 현재 인터프리터로 돌아간다.
+- `get_solver`는 잠금 아래에서 한 번만 풀이기를 만든다(OCR 초기화가 1~2분).
+
+## 구현 방식
+
+- 선택자 목록(`_IMAGE_SELECTORS`, `_INPUT_SELECTORS`, `_REFRESH_SELECTORS`)은 위택스 실측 선택자가 맨 앞, 일반 패턴이 뒤. 새 화면에서 실측한 선택자는 앞쪽에 넣는다.
+- 고정 id가 없을 때의 대체 경로는 "새로고침" 글자 leaf 요소를 기준으로 형제/조상을 훑는 JS다. 찾은 입력칸은 `data-wetax-captcha-target` 속성으로 표시해 두고 [확인] 찾기에서 기준점으로 쓴다.
+- 풀이 수단 순서는 `CAPTCHA_METHOD`로 고르고, 수단마다 `is_available()`로 건너뛴다. 새 수단은 `CaptchaMethod`를 상속해 `solve`/`is_available`를 구현하고 `CaptchaSolver.__init__`의 순서에 넣는다.
+- PaddleOCR은 인식 전용 모듈 우선, 파이프라인은 `enable_mkldnn=False`로 여러 생성자 인자 조합을 차례로 시도(버전 차이 흡수).
+- 디버그 캡처는 `CAPTCHA_DEBUG_DIR/captcha_debug_last.png` 한 장을 덮어쓴다.
+
+## 테스트
+
+- `tests/test_captcha.py`: 정답 정규화(헷갈리는 글자 보정), 6자리 형식, 투명 배경 합성, 선 제거, 확대, 디버그 저장, 첫 유효 답 선택, 실제 위택스 캡처(`tests/fixtures/wetax_captcha/<정답>.png`) 인식률 — 6장 중 4장 이상.
+- `tests/test_captcha_browser.py`: 로컬 HTML로 위택스 마크업 재현. 이미지 재다운로드 금지, id 없는 화면의 대체 탐색, iframe 안 CAPTCHA, 새로고침 후 새 src 대기, [확인] 버튼 우선순위와 새로고침/음성 제외, 레이어 알림 닫기, 오답 시 재시도, 6자리 아닌 답 거부, iframe 입력 + 부모 알림, 수단 없음 → `False`.
+- `tests/test_python_launcher.py`: 가드 환경변수·EXE·이미 3.12면 무동작, 찾은 인터프리터로 재실행 후 자식 종료 코드로 종료, 3.12 없으면 계속, 실제 3.14→3.12 재실행.
+- `tests/test_ime.py`: 여러 배율에서 IME 글꼴 높이·이름이 Tk 글꼴과 같은지 실제 API로 다시 읽어 확인.
+- 추가 테스트도 위택스·2CAPTCHA에 접속하지 않는다. 실제 캡처를 fixture로 넣을 때는 파일 이름을 정답으로 짓는다.

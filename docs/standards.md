@@ -21,12 +21,14 @@
 ## 모듈 경계
 
 - `wetax/`는 `지방세.py`를 import하지 않는다.
+- `wetax/batch.py`는 명단을 읽고 검사만 한다. 브라우저·GUI·파일 삭제를 하지 않는다. 명단 파일을 저장(쓰기)하는 코드는 금지.
+- openpyxl은 사용자 명단을 **읽는** 데만 쓴다. 위택스에 올리는 서식은 openpyxl로 만들지 않는다.
 - `wetax/captcha.py`는 브라우저를 모른다(Playwright import 금지). 입력은 이미지 bytes, 출력은 문자열 또는 `None`.
 - `wetax/captcha_browser.py`는 Playwright 객체를 인자로 받을 뿐 브라우저를 띄우지 않는다.
 
 ## 선택 설치 의존성
 
-- 2CAPTCHA(`requests`), PaddleOCR, ddddocr, PIL, numpy는 없어도 앱이 떠야 한다. 이들은 함수·생성자 안에서 import하고 ImportError면 "사용 불가"로 처리한다. 파일 맨 위에서 import하면 규칙 위반이다.
+- 2CAPTCHA(`requests`), PaddleOCR, ddddocr, PIL, numpy, openpyxl은 없어도 앱이 떠야 한다. 이들은 함수·생성자 안에서 import하고 ImportError면 "사용 불가"로 처리한다. 파일 맨 위에서 import하면 규칙 위반이다.
 - 필수 패키지(playwright, pywin32, pywinauto)를 추가·변경하면 `지방세.py` 머리 주석의 설치 명령과 `CAPTCHA_SETUP.md` 설치 절을 같이 고친다. 의존성 목록 파일은 따로 없다.
 
 ## 스레드

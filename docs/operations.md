@@ -23,8 +23,11 @@ py -3.12 -m playwright install chromium
 # 4) (선택) CAPTCHA 로컬 자동 풀이 — 3.12에서만 설치된다
 py -3.12 -m pip install paddleocr paddlepaddle pillow numpy ddddocr
 
-# 5) (선택) 테스트 도구
-py -3.12 -m pip install pytest
+# 5) (선택) 명단 엑셀 일괄 실행
+py -3.12 -m pip install openpyxl
+
+# 6) (선택) 테스트 도구 — 일괄 처리 테스트에 openpyxl도 필요
+py -3.12 -m pip install pytest openpyxl
 ```
 
 PaddleOCR은 첫 풀이 때 모델을 내려받느라 1~2분 걸린다. 이후엔 캐시를 쓴다.

@@ -14,6 +14,7 @@ SOURCE = next(Path(__file__).resolve().parents[1].glob('*.py'))
 SPEC = importlib.util.spec_from_file_location('wetax_under_test', SOURCE)
 APP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(APP)
+from wetax import batch as APP_BATCH  # noqa: E402
 
 
 class OutputFolderTests(unittest.TestCase):
@@ -35,9 +36,18 @@ class OutputFolderTests(unittest.TestCase):
                 self.assertIn('unavailable', error.call_args.args[1])
 
 
+def app_mock():
+    """App 메서드를 직접 부를 때 내부 도우미는 실제 구현을 쓰는 Mock."""
+    app = Mock()
+    app._delete_temp_excel.side_effect = lambda x: APP.App._delete_temp_excel(app, x)
+    app._register_with_temporary_excel.side_effect = (
+        lambda *a: APP.App._register_with_temporary_excel(app, *a))
+    return app
+
+
 class TemporaryExcelTests(unittest.TestCase):
     def test_delete_failure_warns_without_hiding_registration_error(self):
-        app = Mock()
+        app = app_mock()
         app.after.side_effect = lambda delay, callback: callback()
         bot = Mock()
         bot.register_delegate.side_effect = RuntimeError('registration failed')
@@ -76,9 +86,9 @@ class TemporaryExcelTests(unittest.TestCase):
                 with patch.object(APP, 'make_delegate_excel', return_value=xlsx):
                     if failure:
                         with self.assertRaises(type(failure)):
-                            APP.App._register_with_temporary_excel(Mock(), bot, '테스트', '')
+                            APP.App._register_with_temporary_excel(app_mock(), bot, '테스트', '')
                     else:
-                        APP.App._register_with_temporary_excel(Mock(), bot, '테스트', '')
+                        APP.App._register_with_temporary_excel(app_mock(), bot, '테스트', '')
                 self.assertFalse(xlsx.exists())
                 self.assertEqual(pdf.read_bytes(), b'keep')
 
@@ -646,6 +656,8 @@ class PasswordStorageTests(unittest.TestCase):
         app.year2_var.get.return_value = '2025'
         app.save_pw_var.get.return_value = True
         app.cfg = {'cert_password': 'dpapi:old'}
+        app._cert_index.return_value = 1
+        app._store_settings.side_effect = lambda *a: APP.App._store_settings(app, *a)
         saved = []
         with patch.object(APP, '_protect', side_effect=ImportError('no win32crypt')), \
                 patch.object(APP, 'save_config', side_effect=lambda c: saved.append(dict(c))), \
@@ -655,7 +667,7 @@ class PasswordStorageTests(unittest.TestCase):
         self.assertNotIn('secret', repr(saved))
         app.save_pw_var.set.assert_called_once_with(False)
         warning.assert_called_once()
-        app._jobs.put.assert_called_once()   # 저장만 건너뛰고 실행은 계속한다
+        app._start_job.assert_called_once()   # 저장만 건너뛰고 실행은 계속한다
 
 
 class DelegateExcelTests(unittest.TestCase):
@@ -774,6 +786,177 @@ class WetaxFlowTests(unittest.TestCase):
         self.assertEqual(self.page.input_value('#ctpv'), '99999')
         self.assertTrue(self.page.is_checked('#ms-selectall'))
         wait_captcha.assert_not_called()
+
+
+class BatchListTests(unittest.TestCase):
+    def parse(self, rows):
+        return APP_BATCH.parse_rows(list(enumerate(rows, start=1)))
+
+    def test_header_numbers_and_year_order(self):
+        people = self.parse([
+            ('이름', '주민등록번호', '시작연도', '끝연도'),
+            ('테스트', '000000-0000000', 2025, 2023),
+            ('둘째', 1234567890123, '2024', '2024'),   # 숫자 셀·문자 연도도 받는다
+            (None, None, None, None),
+        ])
+        self.assertEqual([(p.row, p.name, p.rrn, p.years) for p in people], [
+            (2, '테스트', '000000-0000000', [2023, 2024, 2025]),
+            (3, '둘째', '123456-7890123', [2024]),
+        ])
+
+    def test_leading_zero_rrn_saved_as_number_is_restored(self):
+        people = self.parse([('영', 101000000, 2025, 2025)])
+        self.assertEqual(people[0].rrn, '000010-1000000')
+
+    def test_every_bad_row_is_reported_and_nothing_starts(self):
+        with self.assertRaises(APP_BATCH.BatchListError) as ctx:
+            self.parse([
+                ('', '000000-0000000', 2025, 2025),
+                ('짧음', '12345', 2025, 2025),
+                ('범위', '000000-0000001', 2010, 2025),
+                ('연도', '000000-0000002', '25', 2025),
+                ('중복', '000000-0000003', 2025, 2025),
+                ('중복2', '0000000000003', 2025, 2025),
+            ])
+        errors = ctx.exception.errors
+        self.assertEqual([e.split('행')[0] for e in errors], ['1', '2', '3', '4', '6'])
+        self.assertIn('5행과', errors[-1])
+
+    def test_empty_and_too_many(self):
+        with self.assertRaises(APP_BATCH.BatchListError):
+            self.parse([('이름', '주민번호', '시작', '끝')])
+        rows = [(f'P{i}', str(i).zfill(13), 2025, 2025) for i in range(501)]
+        with self.assertRaisesRegex(APP_BATCH.BatchListError, '500'):
+            self.parse(rows)
+
+    def test_reads_real_xlsx_without_modifying_it(self):
+        from openpyxl import Workbook
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '명단.xlsx'
+            wb = Workbook()
+            wb.active.append(['이름', '주민등록번호', '시작연도', '끝연도'])
+            wb.active.append(['테스트', '000000-0000000', 2024, 2025])
+            wb.save(path)
+            before = path.read_bytes()
+            people = APP_BATCH.read_batch_list(path)
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(people[0].years, [2024, 2025])
+
+
+class MultiRowDelegateExcelTests(unittest.TestCase):
+    def test_rows_are_cloned_with_their_own_strings(self):
+        import re
+        import zipfile
+        people = [('첫째', '999999-9999991'), ('둘&째', '999999-9999992'), ('셋째', '999999-9999993')]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(APP, 'OUT_DIR', Path(tmp)):
+            out = APP.make_delegate_excel_rows(people)
+            with zipfile.ZipFile(APP.TEMPLATE_XLSX) as src, zipfile.ZipFile(out) as dst:
+                for name in src.namelist():
+                    if name not in ('xl/sharedStrings.xml', 'xl/worksheets/sheet1.xml'):
+                        self.assertEqual(src.read(name), dst.read(name), name)
+                sheet = dst.read('xl/worksheets/sheet1.xml').decode('utf-8')
+                sst = dst.read('xl/sharedStrings.xml').decode('utf-8')
+            # openpyxl 로 읽어 실제 셀 값과 셀 종류(공유 문자열)를 확인한다.
+            from openpyxl import load_workbook
+            ws = load_workbook(out).active
+            got = [(ws.cell(r, 1).value, ws.cell(r, 2).value, ws.cell(r, 5).value,
+                    ws.cell(r, 6).value, ws.cell(r, 7).value) for r in range(3, 6)]
+        self.assertEqual([g[:2] for g in got], people)
+        self.assertEqual({g[2:] for g in got}, {('010-0000-0000', 'dd@naver.com', '신고위임')})
+        self.assertNotIn('inlineStr', sheet)
+        self.assertIn('<dimension ref="A1:G5"/>', sheet)
+        count = len(re.findall(r'<si>', sst))
+        self.assertIn(f'uniqueCount="{count}"', sst)
+
+
+class BatchWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.people = [APP_BATCH.Person(2, '가', '000000-0000001', [2025]),
+                       APP_BATCH.Person(3, '나', '000000-0000002', [2025]),
+                       APP_BATCH.Person(4, '다', '000000-0000003', [2025])]
+        self.app = app_mock()
+        self.app.do_delegate_var.get.return_value = True
+        self.app.do_issue_var.get.return_value = True
+        self.app.after.side_effect = lambda delay, callback: callback()
+        self.app._register_batch.side_effect = lambda *a: APP.App._register_batch(self.app, *a)
+        self.app._finish_batch.side_effect = lambda *a: APP.App._finish_batch(self.app, *a)
+        self.bot = Mock()
+        self.app._ensure_bot.return_value = self.bot
+        self.bot.query_tax_items.return_value = [dict(year=2025, key='A')]
+
+        def issue(bot, name, rrn, items, pdfs):
+            if name == '나':
+                raise RuntimeError('제출 실패')
+            pdfs.append(Path(f'{name}.pdf'))
+        self.app._issue.side_effect = issue
+
+    def run_batch(self, source):
+        with patch.object(APP.threading, 'Thread'), \
+                patch.object(APP, 'make_delegate_excel_rows') as make_rows, \
+                patch.object(APP, 'make_delegate_excel') as make_one, \
+                patch.object(APP.messagebox, 'showinfo') as info, \
+                patch.object(APP.messagebox, 'showwarning') as warn:
+            make_rows.return_value = Mock()
+            make_one.return_value = Mock()
+            APP.App._batch_worker(self.app, self.people, source, 'pw', 1)
+            self.make_rows, self.make_one = make_rows, make_one
+            return info, warn
+
+    def test_failure_continues_and_keeps_list_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+            self.assertTrue(source.exists())
+        self.assertEqual([c.args[0] for c in self.bot.query_tax_items.call_args_list], ['가', '나', '다'])
+        self.bot.register_delegate.assert_called_once()        # 명단 전체 한 번에 등록
+        message = warn.call_args.args[1]
+        self.assertIn('완료 2명 / 실패 1명', message)
+        self.assertIn('3행 나: 실패 - 제출 실패', message)
+        self.assertNotIn('000000-', message)                     # 결과에 주민번호를 쓰지 않는다
+        info.assert_not_called()
+
+    def test_all_success_deletes_list_file(self):
+        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: pdfs.append(Path('x.pdf'))
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+            self.assertFalse(source.exists())
+        self.assertIn('명단 파일을 삭제했습니다', info.call_args.args[1])
+
+    def test_batch_registration_failure_falls_back_to_one_by_one(self):
+        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: None
+        calls = []
+
+        def register(xlsx):
+            calls.append(xlsx)
+            if len(calls) == 1 or len(calls) == 3:    # 일괄 등록 실패, 두 번째 사람도 실패
+                raise RuntimeError('위임자 검증 실패')
+        self.bot.register_delegate.side_effect = register
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+        self.assertEqual(len(calls), 4)                          # 일괄 1 + 한 명씩 3
+        self.assertEqual([c.args[0] for c in self.bot.query_tax_items.call_args_list], ['가', '다'])
+        self.assertIn('3행 나: 실패 - 위임자 등록: 위임자 검증 실패', warn.call_args.args[1])
+
+    def test_stop_keeps_list_and_reports_unprocessed(self):
+        def issue(bot, name, rrn, items, pdfs):
+            if name == '나':
+                raise APP.StopRequested()
+            pdfs.append(Path('x.pdf'))
+        self.app._issue.side_effect = issue
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+            self.assertTrue(source.exists())
+        message = warn.call_args.args[1]
+        self.assertIn('중지', message)
+        self.assertIn('4행 다: 미처리', message)
+        self.assertEqual(self.bot.query_tax_items.call_count, 2)
 
 
 class SelectionGuiTests(unittest.TestCase):

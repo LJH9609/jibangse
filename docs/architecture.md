@@ -23,6 +23,7 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 | `지방세.py` 모듈 함수 | 서식 엑셀 생성, 주민번호 정규화, 비밀번호 암·복호화, config 입출력 | 없음 (파일·pywin32만) |
 | `wetax.captcha_browser` | 화면(메인+iframe)에서 CAPTCHA 찾기·캡처·입력·확인·오답 처리 | → wetax.captcha, Playwright 객체(인자로 받음) |
 | `wetax.captcha` | 이미지 bytes → 숫자 6자리 문자열 | → 2CAPTCHA/OCR 라이브러리 (모두 선택 설치) |
+| `wetax.batch` | 일괄 처리 명단 엑셀 읽기·검사 → 사람 목록 | → openpyxl(선택 설치, 읽기 전용) |
 | `wetax.python_launcher` | 인터프리터 버전 확인·재실행 | 없음 |
 | `wetax.ime` | Windows IME 조합창 글꼴 설정 | 없음 |
 
@@ -31,7 +32,7 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 ## 스레드 경계
 
 - 메인 스레드: Tk만. 브라우저 객체를 만지지 않는다.
-- 브라우저 스레드: `_browser_loop`가 큐에서 `(이름, 주민번호, 비밀번호, 인증서순번)` 작업을 하나씩 꺼내 `_worker`로 처리한다. Playwright 동기 API는 만든 스레드에서만 쓸 수 있어서 브라우저를 소유한 이 스레드 하나가 앱 수명 내내 산다.
+- 브라우저 스레드: `_browser_loop`가 큐에서 `(함수, 인자)` 작업을 하나씩 꺼내 실행한다. 한 명 실행은 `_worker`, 명단 일괄 실행은 `_batch_worker`다. Playwright 동기 API는 만든 스레드에서만 쓸 수 있어서 브라우저를 소유한 이 스레드 하나가 앱 수명 내내 산다.
 - 경계를 넘는 것: 메인→브라우저는 큐 작업과 `stop_event`, 브라우저→메인은 `self.after(0, …)`로 예약한 콜백(로그 추가, 메시지 창, 선택 표 그리기)뿐. 선택 표 결과는 `threading.Event` + 공유 리스트로 돌려받는다.
 - 보조 스레드: `warm_up_solver`가 OCR 모델을 미리 적재한다(발급 단계를 켠 경우만).
 - 창을 닫으면 큐에 `None`을 넣어 루프를 끝내고 브라우저를 닫는다. 최대 5초 기다린 뒤 창을 파괴한다.
@@ -47,6 +48,10 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 7. `App._issue` → `issue_selected`: 연도별 재검색 → 선택 항목만 체크 → 실제 체크 상태 재확인 → (여러 연도면) 연도별로 다시 검색해 체크 유지 확인 → 별도 탭에서 제출 전 신청번호 목록 확보 → 확인 → 출력 옵션 체크 → 제출 → 신청내역 화면 이동 확인.
    - 체크 유지 확인에 실패하면 제출 없이 `SelectionNotRetained`를 올리고, `_issue`가 연도마다 `reopen_target_search`(발급신청 화면부터 조회 팝업까지 새로 열기, 조회와 같은 3회 재시도) → `issue_selected`(그 연도만) → `print_certificate`를 반복한다.
 8. `print_certificate`: 신청내역에서 제출 전 목록에 없던 새 민원 ID 행을 정확히 하나 찾아 [출력] → 팝업의 pdf.js 뷰어(`viewer.jsp`)에서 PDF 원본 bytes를 꺼내 `output/`에 저장 → 저장한 PDF를 모두 연다.
+
+## 일괄 처리 흐름
+
+[명단 엑셀로 일괄 실행] → 파일 선택 → `wetax.batch.read_batch_list`로 전 행 검사 → 확인 창 → 작업 투입 → `_batch_worker`: 로그인 1회 → (등록 체크 시) 전원 서식 1개 업로드, 실패하면 한 명씩 → (발급 체크 시) 사람마다 `query_tax_items` → 조회된 전부로 `_issue` → 사람별 결과 기록 → `_finish_batch`에서 요약 창·명단 파일 삭제 여부 결정.
 
 ## 외부 시스템
 

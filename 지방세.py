@@ -15,6 +15,7 @@
        py -3.12 -m playwright install chromium
        (CAPTCHA 자동 풀이: py -3.12 -m pip install paddleocr paddlepaddle pillow numpy ddddocr,
         또는 requests + TWOCAPTCHA_API_KEY. 아무 것도 없으면 기존처럼 수동 입력으로 폴백)
+       (명단 엑셀 일괄 실행: py -3.12 -m pip install openpyxl)
 """
 import base64
 import json
@@ -28,13 +29,14 @@ import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import font as tkfont
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 # 3.12가 아닌 Python으로 실행됐으면 여기서 3.12로 다시 실행하고 끝난다(EXE는 해당 없음).
 from wetax.python_launcher import reexec_if_needed
 reexec_if_needed(__file__)
 
 from wetax.captcha import warm_up_solver
+from wetax.batch import BatchListError, read_batch_list
 from wetax.captcha_browser import solve_and_fill_captcha
 from wetax.ime import sync_composition_font
 
@@ -94,20 +96,35 @@ def save_config(cfg: dict) -> None:
 # 2단계: 엑셀 생성
 # ----------------------------------------------------------------------------
 def make_delegate_excel(name: str, rrn: str) -> Path:
+    """한 사람용 위임자 등록 서식."""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return _build_delegate_excel([(name, rrn)], f"위임자등록_{name}_{stamp}.xlsx")
+
+
+def make_delegate_excel_rows(people) -> Path:
+    """여러 사람용 위임자 등록 서식. people: [(이름, ######-#######), ...]"""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return _build_delegate_excel(people, f"위임자등록_일괄{len(people)}명_{stamp}.xlsx")
+
+
+def _build_delegate_excel(people, file_name: str) -> Path:
     """
     원본 서식(xlsx=zip)을 그대로 복사하되, A3/B3 가 가리키는 sharedStrings 항목만
-    이름/주민번호로 교체한다. (openpyxl 로 재저장하면 inlineStr 로 바뀌어
+    첫 사람의 이름/주민번호로 교체한다. (openpyxl 로 재저장하면 inlineStr 로 바뀌어
     위택스에서 '엑셀 컬럼 규격에 맞지 않습니다' 오류가 남)
-    나머지 열(전화/이메일/설정이유)은 서식에 들어있는 기본값을 그대로 사용.
+    둘째 사람부터는 3행을 그대로 복제한 행을 4행부터 붙이고, 이름/주민번호만 새
+    sharedStrings 항목을 가리키게 한다. 전화/이메일/설정이유는 서식 기본값을 공유한다.
     """
     import zipfile
     from xml.sax.saxutils import escape
 
+    if not people:
+        raise ValueError("위임자 등록 대상이 없습니다.")
     if not TEMPLATE_XLSX.exists():
         raise FileNotFoundError(f"서식 파일이 없습니다: {TEMPLATE_XLSX}")
     OUT_DIR.mkdir(exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out = OUT_DIR / f"위임자등록_{name}_{stamp}.xlsx"
+    out = OUT_DIR / file_name
+    name, rrn = people[0]
 
     with zipfile.ZipFile(TEMPLATE_XLSX) as zin:
         sheet = zin.read("xl/worksheets/sheet1.xml").decode("utf-8")
@@ -129,12 +146,41 @@ def make_delegate_excel(name: str, rrn: str) -> Path:
                     parts[i] = "<si><t>%s</t></si>" % escape(targets[idx])
                 idx += 1
         new_sst = "".join(parts)
+        new_sheet = sheet
+
+        if len(people) > 1:
+            base = idx  # 기존 sharedStrings 항목 수 -> 새 항목 번호의 시작
+            extra_si = []
+            row3 = re.search(r'<row r="3"[^>]*>.*?</row>', sheet, flags=re.S).group(0)
+            new_rows = []
+            for n, (p_name, p_rrn) in enumerate(people[1:], start=4):
+                a_idx, b_idx = base + len(extra_si), base + len(extra_si) + 1
+                extra_si += ["<si><t>%s</t></si>" % escape(p_name), "<si><t>%s</t></si>" % escape(p_rrn)]
+                row = row3.replace('<row r="3"', '<row r="%d"' % n, 1)
+                row = re.sub(r'<c r="([A-Z]+)3"', lambda m: '<c r="%s%d"' % (m.group(1), n), row)
+                row = re.sub(r'(<c r="A%d"[^>]*t="s"[^>]*>\s*<v>)\d+(</v>)' % n,
+                             lambda m: m.group(1) + str(a_idx) + m.group(2), row)
+                row = re.sub(r'(<c r="B%d"[^>]*t="s"[^>]*>\s*<v>)\d+(</v>)' % n,
+                             lambda m: m.group(1) + str(b_idx) + m.group(2), row)
+                new_rows.append(row)
+            new_sheet = sheet.replace(row3, row3 + "".join(new_rows), 1)
+            last = len(people) + 2
+            new_sheet = re.sub(r'<dimension ref="A1:([A-Z]+)\d+"/>',
+                               lambda m: '<dimension ref="A1:%s%d"/>' % (m.group(1), last), new_sheet, count=1)
+            new_sst = new_sst.replace("</sst>", "".join(extra_si) + "</sst>")
+            added = len(extra_si)
+            new_sst = re.sub(r'(<sst[^>]*\bcount=")(\d+)(")',
+                             lambda m: m.group(1) + str(int(m.group(2)) + added) + m.group(3), new_sst, count=1)
+            new_sst = re.sub(r'(<sst[^>]*\buniqueCount=")(\d+)(")',
+                             lambda m: m.group(1) + str(int(m.group(2)) + added) + m.group(3), new_sst, count=1)
 
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
                 if item.filename == "xl/sharedStrings.xml":
                     data = new_sst.encode("utf-8")
+                elif item.filename == "xl/worksheets/sheet1.xml" and new_sheet is not sheet:
+                    data = new_sheet.encode("utf-8")
                 zout.writestr(item, data)
     return out
 
@@ -970,6 +1016,8 @@ class App(tk.Tk):
         self.run_btn.pack(side="left", padx=4)
         self.stop_btn = ttk.Button(btn_row, text="중지", command=self.on_stop, state="disabled")
         self.stop_btn.pack(side="left")
+        self.batch_btn = ttk.Button(btn_row, text="명단 엑셀로 일괄 실행", command=self.on_run_batch)
+        self.batch_btn.pack(side="left", padx=4)
         self.output_btn = ttk.Button(btn_row, text="저장 폴더 열기", command=self.on_open_output)
         self.output_btn.pack(side="left", padx=4)
         self.stop_event = threading.Event()
@@ -1072,11 +1120,7 @@ class App(tk.Tk):
             messagebox.showwarning("입력 확인", str(e))
             return
 
-        try:
-            cert_index = max(1, int(self.cert_idx_var.get()))
-        except ValueError:
-            cert_index = 1
-        self.cfg["cert_index"] = cert_index
+        cert_index = self._cert_index()
 
         try:
             y1, y2 = int(self.year1_var.get()), int(self.year2_var.get())
@@ -1091,6 +1135,61 @@ class App(tk.Tk):
         self.years = list(range(y1, y2 + 1))
         self.cfg["year1"], self.cfg["year2"] = y1, y2
 
+        self._store_settings(pw, cert_index)
+        self._start_job(self._worker, (name, rrn, pw, cert_index))
+
+    def _cert_index(self):
+        try:
+            return max(1, int(self.cert_idx_var.get()))
+        except ValueError:
+            return 1
+
+    def _start_job(self, fn, args):
+        self.stop_event.clear()
+        self.run_btn.configure(state="disabled")
+        self.batch_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self._jobs.put((fn, args))
+        if not (self._browser_thread and self._browser_thread.is_alive()):
+            self._browser_thread = threading.Thread(target=self._browser_loop, daemon=True)
+            self._browser_thread.start()
+
+    def on_run_batch(self):
+        pw = self.pw_var.get()
+        if not pw:
+            messagebox.showwarning("입력 확인", "공동인증서 비밀번호를 입력하세요.")
+            return
+        path = filedialog.askopenfilename(
+            parent=self, title="일괄 처리 명단 선택",
+            filetypes=[("Excel 명단", "*.xlsx"), ("모든 파일", "*.*")])
+        if not path:
+            return
+        try:
+            people = read_batch_list(path)
+        except BatchListError as e:
+            shown = e.errors[:15] + ([f"... 외 {len(e.errors) - 15}건"] if len(e.errors) > 15 else [])
+            messagebox.showwarning("명단 확인", "명단에 고칠 곳이 있어 시작하지 않았습니다.\n\n" + "\n".join(shown))
+            return
+        steps = []
+        if self.do_delegate_var.get():
+            steps.append("위임자 등록")
+        if self.do_issue_var.get():
+            steps.append("과세내역 전체 발급")
+        if not steps:
+            messagebox.showwarning("입력 확인", "위임자 등록 또는 발급 중 하나 이상을 선택하세요.")
+            return
+        if not messagebox.askyesno(
+                "일괄 실행",
+                f"{len(people)}명에 대해 {' / '.join(steps)}을(를) 진행합니다.\n"
+                "발급은 명단의 연도에 조회되는 과세내역 전부를 신청합니다.\n\n"
+                "모두 성공하면 명단 파일은 자동으로 삭제됩니다. 진행할까요?", parent=self):
+            return
+        cert_index = self._cert_index()
+        self._store_settings(pw, cert_index)
+        self._start_job(self._batch_worker, (people, Path(path), pw, cert_index))
+
+    def _store_settings(self, pw, cert_index):
+        self.cfg["cert_index"] = cert_index
         # 비밀번호만 저장 (이름/주민번호는 저장하지 않음)
         if self.save_pw_var.get():
             try:
@@ -1108,14 +1207,6 @@ class App(tk.Tk):
         else:
             self.cfg.pop("cert_password", None)
         save_config(self.cfg)
-
-        self.stop_event.clear()
-        self.run_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
-        self._jobs.put((name, rrn, pw, cert_index))
-        if not (self._browser_thread and self._browser_thread.is_alive()):
-            self._browser_thread = threading.Thread(target=self._browser_loop, daemon=True)
-            self._browser_thread.start()
 
     def _choose_items(self, items):
         """워커 스레드에서 호출: 메인 화면에 항목을 표시하고 선택을 기다린다."""
@@ -1321,7 +1412,8 @@ class App(tk.Tk):
                 job = self._jobs.get()
                 if job is None:
                     break
-                self._worker(*job)
+                fn, args = job
+                fn(*args)
         finally:
             self._close_bot()
 
@@ -1389,8 +1481,109 @@ class App(tk.Tk):
                 lambda msg=error_message: messagebox.showerror("오류", msg),
             )
         finally:
-            self.after(0, lambda: (self.run_btn.configure(state="normal"),
-                                   self.stop_btn.configure(state="disabled")))
+            self._reset_buttons()
+
+    def _reset_buttons(self):
+        self.after(0, lambda: (self.run_btn.configure(state="normal"),
+                               self.batch_btn.configure(state="normal"),
+                               self.stop_btn.configure(state="disabled")))
+
+    def _batch_worker(self, people, source, pw, cert_index):
+        """명단의 사람마다 등록/발급한다. 한 사람이 실패해도 다음 사람으로 넘어간다."""
+        results = {}          # 명단 순번 -> (상태, 설명)
+        stopped = False
+        fatal = None
+        try:
+            if self.do_issue_var.get():
+                threading.Thread(target=warm_up_solver, daemon=True).start()
+            bot = self._ensure_bot(pw, cert_index)
+            bot.login()
+            if self.do_delegate_var.get():
+                self._register_batch(bot, people, results)
+            for i, person in enumerate(people):
+                if i in results:
+                    continue                      # 등록 실패한 사람은 발급하지 않는다
+                if not self.do_issue_var.get():
+                    results[i] = ("완료", "위임자 등록")
+                    continue
+                self.log(f"[{i + 1}/{len(people)}] {person.name} 발급 시작")
+                pdfs = []
+                try:
+                    items = bot.query_tax_items(person.name, person.rrn, person.years, self._ask_captcha)
+                    if not items:
+                        results[i] = ("발급 없음", "조회된 과세내역 없음")
+                        continue
+                    # 일괄 모드에서는 명단에 적은 연도의 과세내역 전부가 지정된 발급 대상이다.
+                    self._issue(bot, person.name, person.rrn, items, pdfs)
+                    results[i] = ("완료", f"PDF {len(pdfs)}개")
+                except StopRequested:
+                    if pdfs:
+                        results[i] = ("중지", f"PDF {len(pdfs)}개 저장 후 중지")
+                    raise
+                except Exception as e:
+                    detail = str(e)
+                    if pdfs:
+                        detail += f" (이미 저장된 PDF {len(pdfs)}개)"
+                    results[i] = ("실패", detail)
+                    self.log(f"{person.name}: 실패 - {detail}")
+        except StopRequested:
+            stopped = True
+        except Exception as e:
+            fatal = str(e)
+        finally:
+            self._finish_batch(people, source, results, stopped, fatal)
+            self._reset_buttons()
+
+    def _register_batch(self, bot, people, results):
+        """명단 전체를 한 서식으로 등록하고, 실패하면 사람마다 따로 등록해 문제를 가려낸다."""
+        self.log(f"2단계: 위임자 {len(people)}명 일괄 등록 서식 생성")
+        xlsx = make_delegate_excel_rows([(p.name, p.rrn) for p in people])
+        try:
+            bot.register_delegate(xlsx)
+            return
+        except StopRequested:
+            raise
+        except Exception as e:
+            if len(people) == 1:
+                results[0] = ("실패", f"위임자 등록: {e}")
+                return
+            self.log(f"일괄 등록 실패({e}) - 한 명씩 다시 등록합니다.")
+        finally:
+            self._delete_temp_excel(xlsx)
+        for i, person in enumerate(people):
+            try:
+                self._register_with_temporary_excel(bot, person.name, person.rrn)
+            except StopRequested:
+                raise
+            except Exception as e:
+                results[i] = ("실패", f"위임자 등록: {e}")
+                self.log(f"{person.name}: 위임자 등록 실패 - {e}")
+
+    def _finish_batch(self, people, source, results, stopped, fatal):
+        done = sum(1 for status, _ in results.values() if status in ("완료", "발급 없음"))
+        failed = [i for i, (status, _) in results.items() if status == "실패"]
+        lines = []
+        for i, person in enumerate(people):
+            status, detail = results.get(i, ("미처리", ""))
+            lines.append(f"{person.row}행 {person.name}: {status}" + (f" - {detail}" if detail else ""))
+            self.log(lines[-1])
+        complete = not stopped and fatal is None and len(results) == len(people) and not failed
+        if complete:
+            try:
+                source.unlink()
+                tail = "명단 파일을 삭제했습니다."
+            except OSError as exc:
+                tail = f"명단 파일을 삭제하지 못했습니다. 직접 삭제해 주세요.\n{source} ({exc})"
+        else:
+            tail = ("실패하거나 처리하지 못한 사람이 있어 명단 파일을 남겨 두었습니다.\n"
+                    "다시 실행하기 전에 완료된 행을 명단에서 지우세요(중복 발급 방지).")
+        head = "일괄 처리가 중지되었습니다." if stopped else (
+            f"일괄 처리를 중단했습니다: {fatal}" if fatal else "일괄 처리가 끝났습니다.")
+        summary = f"{head}\n완료 {done}명 / 실패 {len(failed)}명 / 전체 {len(people)}명\n\n"
+        shown = lines[:30] + ([f"... 외 {len(lines) - 30}명(진행 로그 참고)"] if len(lines) > 30 else [])
+        msg = summary + "\n".join(shown) + "\n\n" + tail
+        box = messagebox.showinfo if complete else messagebox.showwarning
+        self.after(0, lambda: box("일괄 처리 결과", msg))
 
     def _issue(self, bot, name, rrn, selected, pdfs):
         """한 번에 신청한다. 위택스가 연도 간 체크를 유지하지 않으면
@@ -1414,12 +1607,15 @@ class App(tk.Tk):
         try:
             bot.register_delegate(xlsx)
         finally:
-            try:
-                xlsx.unlink(missing_ok=True)
-            except OSError as exc:
-                self.log(f"위임자등록 임시 엑셀 삭제 실패: {xlsx} ({exc})")
-                self.after(0, lambda path=xlsx: messagebox.showwarning(
-                    "임시 파일 삭제 실패", f"개인정보가 포함된 임시 엑셀을 직접 삭제해 주세요.\n{path}"))
+            self._delete_temp_excel(xlsx)
+
+    def _delete_temp_excel(self, xlsx):
+        try:
+            xlsx.unlink(missing_ok=True)
+        except OSError as exc:
+            self.log(f"위임자등록 임시 엑셀 삭제 실패: {xlsx} ({exc})")
+            self.after(0, lambda path=xlsx: messagebox.showwarning(
+                "임시 파일 삭제 실패", f"개인정보가 포함된 임시 엑셀을 직접 삭제해 주세요.\n{path}"))
 
 
 if __name__ == "__main__":

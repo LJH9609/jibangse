@@ -1,6 +1,6 @@
 # 위택스 위임자 등록·지방세 과세증명서 발급 자동화
 
-세무사 한 명이 자기 Windows PC에서 쓰는 Tk GUI 프로그램(Python 3.12, 약 2,600줄). 세무사 공동인증서로 위택스에 로그인해, 고객(위임자)을 위임 등록하고, 고객의 과세내역을 연도별로 조회해 고른 항목의 지방세 과세증명서를 발급·PDF로 저장한다. Playwright로 실제 크롬을 조작한다. 서버·DB·다중 사용자 없음 — 이 규모에 맞지 않는 구조(웹 서버, DB, 설정 프레임워크 등)를 들이지 않는다.
+세무사 한 명이 자기 Windows PC에서 쓰는 Tk GUI 프로그램(Python 3.12, 약 2,600줄). 세무사 공동인증서로 위택스에 로그인해, 고객(위임자)을 위임 등록하고, 고객의 과세내역을 연도별로 조회해 고른 항목의 지방세 과세증명서를 발급·PDF로 저장한다. 명단 엑셀로 여러 고객을 한 번에 처리할 수도 있다. Playwright로 실제 크롬을 조작한다. 서버·DB·다중 사용자 없음 — 이 규모에 맞지 않는 구조(웹 서버, DB, 설정 프레임워크 등)를 들이지 않는다.
 
 ## 프로젝트 구조
 
@@ -23,9 +23,9 @@
 │       ├── findings.md            → 아직 못 푼 문제
 │       └── decisions/
 │           ├── index.md           → 결정 목록
-│           └── 0001~0008-*.md     → 개별 결정(배경·대안·결과)
+│           └── 0001~0009-*.md     → 개별 결정(배경·대안·결과)
 ├── wetax/
-│   └── AGENTS.md                  → CAPTCHA 풀이·브라우저 처리, 3.12 재실행, IME 패키지 규칙
+│   └── AGENTS.md                  → CAPTCHA 풀이·브라우저 처리, 명단 읽기, 3.12 재실행, IME 패키지 규칙
 └── tests/                         → 오프라인 테스트(로컬 HTML, 실제 CAPTCHA 캡처 fixture)
 ```
 
@@ -43,7 +43,7 @@
 
 - 항상: `docs/standards.md`, `docs/engineering-notes.md`, 건드리는 곳이 `wetax/`면 `wetax/AGENTS.md`.
 - 발급·신청내역·PDF 출력(`issue_selected`, `_read_application_rows`, `_find_submitted_row`, `print_certificate`)을 고치기 전: `docs/business-rules.md` "발급 규칙", `docs/tracking/decisions/0005-*`, `0006-*`, `0008-*`, 그리고 `tests/test_issuance.py`의 해당 테스트.
-- 일괄 처리(여러 고객 엑셀 업로드)를 만들기 전: `docs/tracking/status.md` 남은 일 "여러 고객 일괄 처리", `docs/business-rules.md` 전체, 결정 `0001`(서식 행 추가는 현재 방식 확장 필요), `0004`(순차 처리), `0005`(고객별 기준선).
+- 일괄 처리(`_batch_worker`, `_register_batch`, `_finish_batch`, `wetax/batch.py`, 여러 행 서식 생성)를 고치기 전: `docs/business-rules.md` "명단 엑셀 일괄 처리"와 "발급 규칙", 결정 `0001`, `0005`, `0009`. 명단 파일 삭제 조건을 넓히면 중복 발급·개인정보 문제가 생긴다.
 - 비밀번호 저장·config·임시 파일을 고치기 전: `docs/security.md` "비밀번호 관리"와 "임시 위임자 엑셀", 결정 `0007-*`.
 - 위택스 화면 선택자가 안 맞아 멈출 때: `docs/engineering-notes.md` "위택스 화면"과 끝의 체크리스트.
 - CAPTCHA 인식이 안 될 때: `docs/engineering-notes.md` "CAPTCHA", `logs/captcha_debug_last.png`.

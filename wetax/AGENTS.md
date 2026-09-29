@@ -4,7 +4,7 @@
 
 - `captcha.py`: CAPTCHA 이미지 bytes → 정답 문자열. 전처리(흰 배경 합성, 유채색 선 제거, 확대), 풀이 수단(2CAPTCHA, PaddleOCR, ddddocr), 정답 형식 검사, 프로그램 전체 공유 풀이기(`get_solver`).
 - `captcha_browser.py`: Playwright page를 받아 화면(메인+모든 iframe)에서 CAPTCHA를 찾고, 캡처·입력·[확인]·오답 알림 닫기·새로고침을 반복하는 `solve_and_fill_captcha`.
-- `batch.py`: 일괄 처리 명단 엑셀(A 이름, B 주민번호, C 시작연도, D 끝연도)을 읽어 모든 행을 검사하고 `Person(row, name, rrn, years)` 목록을 돌려준다. 틀린 행이 하나라도 있으면 `BatchListError(errors=[행별 사유])`.
+- `batch.py`: 일괄 처리 명단 엑셀(A 이름, B 주민번호, C 시작연도, D 끝연도)을 읽어 모든 행을 검사하고 `Person(row, name, rrn, years)` 목록을 돌려준다. 틀린 행이 하나라도 있으면 `BatchListError(errors=[행별 사유])`. `make_template(path)`는 빈 명단 양식(머리글, 텍스트 형식 주민번호 칸, 연도 입력 제한, `작성 방법` 시트)을 새로 만든다.
 - `python_launcher.py`: 3.12가 아니면 3.12로 다시 실행.
 - `ime.py`: Tk 위젯의 Windows IME 조합 글꼴 맞추기.
 
@@ -18,7 +18,7 @@
 ## 지켜야 할 것
 
 - 명단 검사는 전부 모아서 한 번에 알린다(첫 오류에서 멈추지 않는다). 부분 목록을 돌려주는 경로는 없다 — 틀린 행이 있으면 아무도 처리하지 않는다.
-- 명단 파일은 `read_only=True`로 열고 닫는다. 저장하지 않는다. 주민번호를 오류 문구에 넣지 않는다(행 번호로만 가리킨다).
+- 명단 파일은 `read_only=True`로 열고 닫는다. 저장하지 않는다. 양식은 예시 데이터 없이 머리글만 둔다 — 빈 양식을 읽으면 "처리할 사람이 없습니다"가 나와야 한다. 양식 머리글·열 순서를 바꾸면 `parse_rows`의 열 해석과 `작성 방법` 안내를 같이 바꾼다. 주민번호를 오류 문구에 넣지 않는다(행 번호로만 가리킨다).
 
 - 정답 형식: 기본은 숫자 정확히 6자리. `is_valid_answer`를 통과하지 못한 값은 입력칸에 넣지 않는다. 풀이기 전체도 형식에 맞는 첫 답만 돌려준다.
 - CAPTCHA 이미지는 화면 요소 스크린샷(또는 `data:` URI, canvas `toDataURL`)으로만 얻는다. `img.src`를 HTTP로 다시 받는 코드는 금지 — 서버가 새 문제를 발급한다.
@@ -45,7 +45,7 @@
 
 - `tests/test_captcha.py`: 정답 정규화(헷갈리는 글자 보정), 6자리 형식, 투명 배경 합성, 선 제거, 확대, 디버그 저장, 첫 유효 답 선택, 2CAPTCHA https 사용, 2CAPTCHA 대기 중 중지가 2초 안에 전달됨, `check_stop` 없는 수단 호환, 실제 위택스 캡처(`tests/fixtures/wetax_captcha/<정답>.png`) 인식률 — 6장 중 4장 이상.
 - `tests/test_captcha_browser.py`: 로컬 HTML로 위택스 마크업 재현. 이미지 재다운로드 금지, id 없는 화면의 대체 탐색, iframe 안 CAPTCHA, 새로고침 후 새 src 대기, [확인] 버튼 우선순위와 새로고침/음성 제외, 화면의 다른 [확인]은 누르지 않고 Enter, 풀이 중 중지 전달, 레이어 알림 닫기, 오답 시 재시도, 6자리 아닌 답 거부, iframe 입력 + 부모 알림, 수단 없음 → `False`.
-- `tests/test_issuance.py`의 `BatchListTests`: 머리글·숫자 셀·연도 역순, 앞자리 0 복원, 모든 틀린 행 보고(빈 이름·자릿수·범위·연도 형식·중복), 0명·501명, 실제 xlsx를 읽고 파일이 바뀌지 않음.
+- `tests/test_issuance.py`의 `BatchListTests`: 머리글·숫자 셀·연도 역순, 앞자리 0 복원, 모든 틀린 행 보고(빈 이름·자릿수·범위·연도 형식·중복), 0명·501명, 실제 xlsx를 읽고 파일이 바뀌지 않음. `BatchTemplateTests`: 양식 머리글·텍스트 형식·빈 양식 거부·채운 뒤 읽기, 양식 저장 버튼(저장·열기·취소·잠긴 파일).
 - `tests/test_python_launcher.py`: 가드 환경변수·EXE·이미 3.12면 무동작, 찾은 인터프리터로 재실행 후 자식 종료 코드로 종료, 3.12 없으면 계속, 실제 3.14→3.12 재실행.
 - `tests/test_ime.py`: 여러 배율에서 IME 글꼴 높이·이름이 Tk 글꼴과 같은지 실제 API로 다시 읽어 확인.
 - 추가 테스트도 위택스·2CAPTCHA에 접속하지 않는다. 실제 캡처를 fixture로 넣을 때는 파일 이름을 정답으로 짓는다.

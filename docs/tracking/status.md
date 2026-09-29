@@ -1,6 +1,6 @@
 # 현재 상태
 
-기준일 2026-09-29. `py -3.12 -m pytest -q` 결과: 테스트 106개 통과, 하위 테스트 3개 통과, 실패·건너뜀 없음(이 PC에 PaddleOCR·ddddocr·Python 3.12/3.14 모두 설치).
+기준일 2026-09-29. `py -3.12 -m pytest -q` 결과: 테스트 110개 통과, 하위 테스트 3개 통과, 실패·건너뜀 없음(이 PC에 PaddleOCR·ddddocr·Python 3.12/3.14 모두 설치).
 
 ## 완료
 
@@ -26,6 +26,7 @@
 | 한글 IME 조합 글꼴 동기화 | 구현·테스트 통과 | `tests/test_ime.py` |
 | 저장 폴더 열기 버튼 | 구현·테스트 통과 | `OutputFolderTests` |
 | 명단 엑셀 일괄 처리(전 행 검사, 전원 일괄 등록 + 실패 시 한 명씩, 사람별 전체 발급, 실패해도 계속, 결과 요약, 전원 성공 시 명단 삭제) | 구현·테스트 통과(모의 객체·로컬 파일) | `BatchListTests`, `MultiRowDelegateExcelTests`, `BatchWorkerTests`. 실제 위택스에서 여러 행 서식 업로드는 미확인 |
+| 명단 양식 받기(빈 양식 저장·열기) | 구현·테스트 통과 | `BatchTemplateTests` |
 
 실제 위택스를 상대로 한 끝-끝 자동 검증은 없다(테스트는 오프라인 규칙).
 

@@ -5,7 +5,8 @@
     A: 이름   B: 주민등록번호   C: 시작연도   D: 끝연도
 
 모든 행을 먼저 검사해서 하나라도 틀리면 아무것도 처리하지 않도록 오류 목록을 돌려준다.
-파일은 읽기만 한다(다시 저장하지 않는다).
+사용자가 채운 명단은 읽기만 한다(다시 저장하지 않는다). 쓰는 것은 빈 양식을 새로
+만드는 make_template 하나뿐이다.
 """
 import re
 from dataclasses import dataclass, field
@@ -122,3 +123,59 @@ def read_batch_list(path) -> List[Person]:
     finally:
         wb.close()
     return parse_rows(rows)
+
+
+HEADERS = ("이름", "주민등록번호", "시작연도", "끝연도")
+GUIDE = (
+    "일괄 처리 명단 작성 방법",
+    "",
+    "1. '명단' 시트의 2행부터 한 사람씩 적습니다. 머리글(1행)은 지우지 않아도 됩니다.",
+    "2. 이름: 위택스에 등록된 이름과 똑같이 적습니다.",
+    "3. 주민등록번호: 000000-0000000 또는 숫자 13자리. 칸이 텍스트 형식이라 앞자리 0이 사라지지 않습니다.",
+    "4. 시작연도·끝연도: 4자리 연도. 한 해만 발급하면 두 칸에 같은 연도를 적습니다. 차이는 최대 10년.",
+    f"5. 한 번에 최대 {MAX_PEOPLE}명. 같은 주민등록번호를 두 번 적으면 시작하지 않습니다.",
+    "6. 적은 연도에 조회되는 과세내역은 전부 발급합니다.",
+    "7. 모두 성공하면 이 파일은 자동으로 삭제됩니다. 실패한 사람이 있으면 파일이 남으니,",
+    "   다시 실행하기 전에 완료된 행을 지워 주세요(그대로 두면 중복 발급됩니다).",
+    "",
+    "프로그램은 첫 번째 시트('명단')만 읽습니다. 이 시트는 읽지 않습니다.",
+)
+
+
+def make_template(path) -> None:
+    """빈 일괄 처리 명단 양식을 새로 만든다(머리글·텍스트 형식 주민번호 칸·작성 방법 시트)."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.worksheet.datavalidation import DataValidation
+    except ImportError:
+        raise BatchListError(["명단 양식을 만들려면 openpyxl이 필요합니다: py -3.12 -m pip install openpyxl"])
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "명단"
+    ws.append(HEADERS)
+    fill = PatternFill("solid", fgColor="DDEBF7")
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+        cell.fill = fill
+        cell.alignment = Alignment(horizontal="center")
+    for col, width in zip("ABCD", (16, 20, 11, 11)):
+        ws.column_dimensions[col].width = width
+    last = MAX_PEOPLE + 1
+    for row in range(2, last + 1):
+        # 주민번호를 숫자로 바꿔 앞자리 0을 잃지 않도록 텍스트 형식으로 둔다.
+        ws.cell(row, 2).number_format = "@"
+    years = DataValidation(type="whole", operator="between", formula1="1990", formula2="2100",
+                           showErrorMessage=True, errorTitle="연도",
+                           error="4자리 연도를 입력하세요.")
+    years.add(f"C2:D{last}")
+    ws.add_data_validation(years)
+    ws.freeze_panes = "A2"
+
+    guide = wb.create_sheet("작성 방법")
+    guide.column_dimensions["A"].width = 100
+    for line in GUIDE:
+        guide.append([line])
+    guide["A1"].font = Font(bold=True, size=12)
+    wb.save(str(path))

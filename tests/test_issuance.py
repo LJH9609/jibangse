@@ -843,6 +843,52 @@ class BatchListTests(unittest.TestCase):
         self.assertEqual(people[0].years, [2024, 2025])
 
 
+class BatchTemplateTests(unittest.TestCase):
+    def test_template_has_headers_text_rrn_column_and_reads_back(self):
+        from openpyxl import load_workbook
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '양식.xlsx'
+            APP_BATCH.make_template(path)
+            wb = load_workbook(path)
+            ws = wb.worksheets[0]
+            self.assertEqual(wb.sheetnames, ['명단', '작성 방법'])
+            self.assertEqual([c.value for c in ws[1]], ['이름', '주민등록번호', '시작연도', '끝연도'])
+            self.assertEqual(ws['B2'].number_format, '@')
+            self.assertEqual(ws['B501'].number_format, '@')
+            self.assertEqual(ws.freeze_panes, 'A2')
+            # 빈 양식은 처리할 사람이 없다고 알려야 한다(예시 행이 실수로 처리되지 않게).
+            with self.assertRaisesRegex(APP_BATCH.BatchListError, '처리할 사람이 없습니다'):
+                APP_BATCH.read_batch_list(path)
+            ws.append(['테스트', '000000-0000000', 2024, 2025])
+            wb.save(path)
+            people = APP_BATCH.read_batch_list(path)
+        self.assertEqual([(p.name, p.rrn, p.years) for p in people],
+                         [('테스트', '000000-0000000', [2024, 2025])])
+
+    def test_save_template_button_writes_and_opens(self):
+        app = Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '양식.xlsx'
+            with patch.object(APP.filedialog, 'asksaveasfilename', return_value=str(path)), \
+                    patch.object(APP.os, 'startfile') as open_file:
+                APP.App.on_save_template(app)
+                self.assertTrue(path.exists())
+                open_file.assert_called_once_with(str(path))
+
+    def test_save_template_cancel_does_nothing(self):
+        with patch.object(APP.filedialog, 'asksaveasfilename', return_value=''), \
+                patch.object(APP, 'make_template') as make:
+            APP.App.on_save_template(Mock())
+            make.assert_not_called()
+
+    def test_save_template_locked_file_is_reported(self):
+        with patch.object(APP.filedialog, 'asksaveasfilename', return_value='C:/x/양식.xlsx'), \
+                patch.object(APP, 'make_template', side_effect=PermissionError('locked')), \
+                patch.object(APP.messagebox, 'showerror') as error:
+            APP.App.on_save_template(Mock())
+            self.assertIn('locked', error.call_args.args[1])
+
+
 class MultiRowDelegateExcelTests(unittest.TestCase):
     def test_rows_are_cloned_with_their_own_strings(self):
         import re

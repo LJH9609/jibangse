@@ -21,7 +21,8 @@
 ## 모듈 경계
 
 - `wetax/`는 `지방세.py`를 import하지 않는다.
-- `wetax/batch.py`는 명단을 읽고 검사만 한다. 브라우저·GUI·파일 삭제를 하지 않는다. 명단 파일을 저장(쓰기)하는 코드는 금지.
+- `wetax/batch.py`는 명단을 읽고 검사하고, 빈 양식을 새로 만드는 것만 한다. 브라우저·GUI·파일 삭제를 하지 않는다. 사용자가 채운 명단 파일을 저장(쓰기)하는 코드는 금지 — 쓰기는 `make_template`의 새 빈 양식뿐이다.
+- 빈 양식에 예시 데이터 행을 넣지 않는다. 예시 행을 지우지 않고 실행하면 그 행이 실제 처리 대상이 된다.
 - openpyxl은 사용자 명단을 **읽는** 데만 쓴다. 위택스에 올리는 서식은 openpyxl로 만들지 않는다.
 - `wetax/captcha.py`는 브라우저를 모른다(Playwright import 금지). 입력은 이미지 bytes, 출력은 문자열 또는 `None`.
 - `wetax/captcha_browser.py`는 Playwright 객체를 인자로 받을 뿐 브라우저를 띄우지 않는다.

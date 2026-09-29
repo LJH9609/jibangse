@@ -36,7 +36,7 @@ from wetax.python_launcher import reexec_if_needed
 reexec_if_needed(__file__)
 
 from wetax.captcha import warm_up_solver
-from wetax.batch import BatchListError, read_batch_list
+from wetax.batch import BatchListError, make_template, read_batch_list
 from wetax.captcha_browser import solve_and_fill_captcha
 from wetax.ime import sync_composition_font
 
@@ -1018,6 +1018,8 @@ class App(tk.Tk):
         self.stop_btn.pack(side="left")
         self.batch_btn = ttk.Button(btn_row, text="명단 엑셀로 일괄 실행", command=self.on_run_batch)
         self.batch_btn.pack(side="left", padx=4)
+        self.template_btn = ttk.Button(btn_row, text="명단 양식 받기", command=self.on_save_template)
+        self.template_btn.pack(side="left")
         self.output_btn = ttk.Button(btn_row, text="저장 폴더 열기", command=self.on_open_output)
         self.output_btn.pack(side="left", padx=4)
         self.stop_event = threading.Event()
@@ -1060,6 +1062,28 @@ class App(tk.Tk):
 
     def _sync_name_ime(self, event=None):
         sync_composition_font(self.name_entry, self.ui_font)
+
+    def on_save_template(self):
+        """빈 일괄 처리 명단 양식을 사용자가 고른 곳에 저장하고 연다."""
+        path = filedialog.asksaveasfilename(
+            parent=self, title="명단 양식 저장", defaultextension=".xlsx",
+            initialfile="일괄처리_명단양식.xlsx", filetypes=[("Excel 명단", "*.xlsx")])
+        if not path:
+            return
+        try:
+            make_template(path)
+        except BatchListError as e:
+            messagebox.showerror("명단 양식", str(e))
+            return
+        except OSError as e:
+            # 같은 이름의 파일이 Excel에 열려 있으면 덮어쓸 수 없다.
+            messagebox.showerror("명단 양식", f"양식을 저장할 수 없습니다.\n{path}\n\n{e}")
+            return
+        self.log(f"명단 양식 저장: {path}")
+        try:
+            os.startfile(path)
+        except OSError:
+            messagebox.showinfo("명단 양식", f"명단 양식을 저장했습니다.\n{path}")
 
     def on_open_output(self):
         try:

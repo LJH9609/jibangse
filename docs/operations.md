@@ -81,6 +81,7 @@ py -3.12 -m pytest tests/test_captcha.py -q   # 로컬 OCR 설치 확인
 | `.browser_profile/` | 크롬 영구 프로필 | 앱을 닫은 뒤에만. 지우면 위택스 팝업·인증서 허용 설정을 다시 해야 한다 |
 | `output/` | 과세증명서 PDF, (잠깐) 임시 위임자 엑셀 | PDF는 세무사가 직접 관리. 남아 있는 `위임자등록_*.xlsx`는 삭제 실패분이므로 지운다 |
 | `logs/captcha_debug_last.png` | 마지막 CAPTCHA 캡처 | 됨 |
+| `logs/crash.log` | 실행 시작 시각과, 프로그램이 통째로 죽었을 때의 스레드별 위치 | 됨. 비정상 종료 원인을 볼 때 쓴다 |
 
 앱의 [저장 폴더 열기]가 `output/`을 연다(없으면 만든다).
 

@@ -62,6 +62,14 @@
 **"오늘 하루 그만보기" 팝업**
 - 페이지 이동마다 `close_popups()`로 해당 글자·"닫기" 버튼을 JS로 누른다. 실패해도 무시한다.
 
+## 프로세스 충돌
+
+**인증서 창 처리 직전에 프로그램이 오류 창 없이 통째로 꺼진다**
+- 증상: 로그인 단계(브라우저가 뜬 뒤 몇 초)에서 창이 사라진다. Windows 이벤트 로그에 `python.exe`, 오류 모듈 `python312.dll`, 예외 `0xc0000005` 기록. 2026-09-29 명단 일괄 실행에서 한 번 발생.
+- 원인(덤프 분석): 충돌 스레드 스택에 `win32ui.pyd` 초기화가 있었다. pywinauto가 `base_wrapper`에서 `import win32ui`(MFC)를 하는데, 이것이 브라우저 스레드에서 처음 일어나고 같은 때 OCR 적재 스레드가 PaddlePaddle을 import 중이었다. 오프라인 재현은 되지 않았다(경합 조건).
+- 대응: 앱 시작 때 메인 스레드에서 `win32ui`를 미리 import 한다(`preload_native_modules`). 메인 스레드에서 pywinauto 전체를 import 하지는 않는다 — UIA COM 객체가 메인 스레드 아파트에 묶여 브라우저 스레드에서 쓰기 어려워진다.
+- 재발 확인: `logs/crash.log`에 충돌 순간의 모든 스레드 Python 스택이 남는다(`faulthandler`, 변수 값은 안 남음). 이벤트 뷰어 > Windows 로그 > 응용 프로그램의 "Application Error"와 `%LOCALAPPDATA%\CrashDumps\python.exe.*.dmp`도 함께 본다.
+
 ## 브라우저 수명
 
 **`is_alive()`는 왕복 호출을 해야 정확하다**

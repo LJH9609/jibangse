@@ -905,6 +905,35 @@ class WetaxBot:
         return out
 
 
+def preload_native_modules():
+    """pywin32의 win32ui(MFC)를 메인 스레드에서 미리 불러 둔다.
+
+    인증서 창 처리 때 pywinauto가 win32ui를 import 하는데, 이것이 브라우저 스레드에서
+    처음 일어나면서 OCR 적재 스레드와 겹칠 때 Python 전체가 접근 위반(0xc0000005)으로
+    죽은 사례가 있다(충돌 덤프에서 win32ui 초기화 중 python312.dll 오류 확인).
+    한 번 불린 모듈은 다시 초기화되지 않으므로 메인 스레드에서 먼저 불러 둔다."""
+    try:
+        import win32ui  # noqa: F401
+    except Exception:
+        pass
+
+
+def enable_crash_log():
+    """Python이 통째로 죽을 때 모든 스레드의 위치를 logs/crash.log 에 남긴다.
+    함수 이름과 줄 번호만 기록되고 변수 값(개인정보)은 남지 않는다."""
+    import faulthandler
+    try:
+        log_dir = BASE_DIR / "logs"
+        log_dir.mkdir(exist_ok=True)
+        handle = open(log_dir / "crash.log", "a", encoding="utf-8")
+        handle.write(f"\n=== 시작 {datetime.now():%Y-%m-%d %H:%M:%S} ===\n")
+        handle.flush()
+        faulthandler.enable(handle, all_threads=True)
+        return handle
+    except Exception:
+        return None
+
+
 # ----------------------------------------------------------------------------
 # GUI
 # ----------------------------------------------------------------------------
@@ -916,6 +945,7 @@ class App(tk.Tk):
         except Exception:
             pass
         super().__init__()
+        preload_native_modules()
         self.title("위택스 위임자 등록 자동화")
         # Tk 글꼴은 DPI를 반영한 pixel 단위로 지정한다.
         # Windows IME 조합 글꼴은 별도이므로 이름 칸에 포커스가 올 때 동기화한다.
@@ -1643,4 +1673,5 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    _crash_log = enable_crash_log()   # 프로세스가 끝날 때까지 열어 둔다
     App().mainloop()

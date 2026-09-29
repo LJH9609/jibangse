@@ -1005,6 +1005,43 @@ class BatchWorkerTests(unittest.TestCase):
         self.assertEqual(self.bot.query_tax_items.call_count, 2)
 
 
+class NativeModulePreloadTests(unittest.TestCase):
+    def test_app_preloads_win32ui_on_main_thread(self):
+        # 브라우저 스레드에서 win32ui 를 처음 import 하면 Python 전체가 죽을 수 있다.
+        loaded_on = []
+        real_import = __import__
+
+        def spy(name, *args, **kwargs):
+            if name == 'win32ui' and 'win32ui' not in sys.modules:
+                loaded_on.append(threading.current_thread() is threading.main_thread())
+            return real_import(name, *args, **kwargs)
+
+        with patch('builtins.__import__', side_effect=spy):
+            APP.preload_native_modules()
+        self.assertIn('win32ui', sys.modules)
+        self.assertTrue(all(loaded_on))
+
+    def test_app_calls_preload(self):
+        with patch.object(APP, 'load_config', return_value={}), \
+                patch.object(APP, 'preload_native_modules') as preload:
+            root = APP.App()
+        try:
+            preload.assert_called_once()
+        finally:
+            root.destroy()
+
+    def test_crash_log_is_written_under_program_folder(self):
+        import faulthandler
+        with tempfile.TemporaryDirectory() as tmp, patch.object(APP, 'BASE_DIR', Path(tmp)):
+            handle = APP.enable_crash_log()
+            try:
+                self.assertTrue(faulthandler.is_enabled())
+                self.assertTrue((Path(tmp) / 'logs' / 'crash.log').exists())
+            finally:
+                faulthandler.enable()   # 테스트 러너의 기본 출력으로 되돌린다
+                handle.close()
+
+
 class SelectionGuiTests(unittest.TestCase):
     def test_gui_returns_only_checked_item(self):
         with patch.object(APP, 'load_config', return_value={}):

@@ -27,7 +27,7 @@
 | 저장 폴더 열기 버튼 | 구현·테스트 통과 | `OutputFolderTests` |
 | 명단 엑셀 일괄 처리(전 행 검사, 전원 일괄 등록 + 실패 시 한 명씩, 사람별 전체 발급, 실패해도 계속, 결과 요약, 전원 성공 시 명단 삭제) | 구현·테스트 통과(모의 객체·로컬 파일) | `BatchListTests`, `MultiRowDelegateExcelTests`, `BatchWorkerTests`. 실제 위택스에서 여러 행 서식 업로드는 미확인 |
 | 명단 양식 받기(빈 양식 저장·열기) | 구현·테스트 통과 | `BatchTemplateTests` |
-| 네이티브 충돌 방지(win32ui 메인 스레드 선적재) + 충돌 기록(`logs/crash.log`) | 구현·테스트 통과. 원래 충돌은 재현되지 않아 재발 여부는 실제 실행으로만 확인 가능 | `NativeModulePreloadTests` |
+| 네이티브 충돌 방지(win32ui 메인 스레드 선적재) + 충돌 기록(`logs/crash.log`) | 구현·테스트 통과. 원래 충돌은 재현되지 않아 재발 여부는 실제 실행으로만 확인 가능 | `NativeModulePreloadTests`, `SelectionGuiTests` |
 
 실제 위택스를 상대로 한 끝-끝 자동 검증은 없다(테스트는 오프라인 규칙).
 

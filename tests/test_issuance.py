@@ -17,6 +17,57 @@ SPEC.loader.exec_module(APP)
 from wetax import batch as APP_BATCH  # noqa: E402
 
 
+def dispose_app(root):
+    """Tk 창을 없애고 순환 참조(App <-> Tk 변수)를 메인 스레드에서 바로 수거한다."""
+    import gc
+    try:
+        root.destroy()
+    finally:
+        gc.collect()
+
+
+_SHARED = {}
+
+
+def shared_app():
+    """GUI 테스트가 함께 쓰는 App 하나. Tk 인터프리터를 한 프로세스에서 여러 번
+    만들었다 없애면 스레드를 쓰는 GUI 테스트 뒤에 Tk 생성이 가끔 실패해서, 창은 한 번만 만든다."""
+    if 'app' not in _SHARED:
+        with patch.object(APP, 'load_config', return_value={}), \
+                patch.object(APP, 'preload_native_modules') as preload:
+            root = APP.App()
+        root.withdraw()
+        root.log = Mock()
+        _SHARED['app'] = root
+        _SHARED['preload_calls'] = preload.call_count
+    root = _SHARED['app']
+    root.stop_event.clear()
+    return root
+
+
+def tearDownModule():
+    if 'app' in _SHARED:
+        dispose_app(_SHARED.pop('app'))
+
+
+def start_tcl_thread(target):
+    """Tcl 을 건드리는 테스트 스레드를 시작하고, OS 스레드 핸들을 함께 돌려준다."""
+    import ctypes
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    handle = ctypes.windll.kernel32.OpenThread(0x00100000, False, thread.native_id)  # SYNCHRONIZE
+    return thread, handle
+
+
+def join_tcl_thread(thread, handle, timeout=5):
+    """Python join 뒤에도 OS 스레드 종료(Tcl 스레드 정리 포함)까지 기다린다."""
+    import ctypes
+    thread.join(timeout)
+    if handle:
+        ctypes.windll.kernel32.WaitForSingleObject(handle, int(timeout * 1000))
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
 class OutputFolderTests(unittest.TestCase):
     def test_button_creates_and_opens_output_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -590,21 +641,23 @@ class ApplicationTableTests(unittest.TestCase):
 class PasswordStorageTests(unittest.TestCase):
     """인증서 비밀번호는 DPAPI 암호문으로만 저장한다."""
 
-    def run_app(self, cfg, protect=None):
+    def migrate(self, cfg, restored_pw, protect=None):
+        """App 생성 시 저장값 복원 뒤 부르는 처리만 떼어 검사한다(Tk 창 없이)."""
+        app = Mock()
+        app.cfg = dict(cfg)
+        app.pw_var.get.return_value = restored_pw
         saved = []
-        patches = [patch.object(APP, 'load_config', return_value=dict(cfg)),
-                   patch.object(APP, 'save_config', side_effect=lambda c: saved.append(dict(c)))]
+        patches = [patch.object(APP, 'save_config', side_effect=lambda c: saved.append(dict(c)))]
         if protect is not None:
             patches.append(patch.object(APP, '_protect', side_effect=protect))
         for p in patches:
             p.start()
         try:
-            root = APP.App()
-            root.withdraw()
-            return root, saved
+            APP.App._migrate_legacy_password(app)
         finally:
             for p in patches:
                 p.stop()
+        return app, saved
 
     def test_protect_refuses_without_dpapi(self):
         with patch.dict('sys.modules', {'win32crypt': None}):
@@ -620,30 +673,28 @@ class PasswordStorageTests(unittest.TestCase):
 
     def test_legacy_b64_password_is_reencrypted_on_start(self):
         legacy = 'b64:' + base64.b64encode('secret'.encode()).decode()
-        root, saved = self.run_app({'cert_password': legacy}, protect=lambda pw: 'dpapi:X')
-        try:
-            self.assertEqual(root.pw_var.get(), 'secret')
-            self.assertEqual(saved[-1]['cert_password'], 'dpapi:X')
-        finally:
-            root.destroy()
+        self.assertEqual(APP._unprotect(legacy), 'secret')   # 예전 값도 읽을 수는 있다
+        app, saved = self.migrate({'cert_password': legacy}, 'secret', protect=lambda pw: 'dpapi:X')
+        self.assertEqual(saved[-1]['cert_password'], 'dpapi:X')
 
     def test_legacy_password_is_removed_when_encryption_fails(self):
         def fail(pw):
             raise ImportError('no win32crypt')
-        root, saved = self.run_app({'cert_password': 'plain-secret'}, protect=fail)
-        try:
-            self.assertNotIn('cert_password', saved[-1])
-            self.assertFalse(root.save_pw_var.get())
-            self.assertEqual(root.pw_var.get(), 'plain-secret')   # 이번 실행에는 그대로 쓴다
-        finally:
-            root.destroy()
+        app, saved = self.migrate({'cert_password': 'plain-secret'}, 'plain-secret', protect=fail)
+        self.assertNotIn('cert_password', saved[-1])
+        app.save_pw_var.set.assert_called_once_with(False)
+        app.pw_var.set.assert_not_called()          # 이번 실행에는 입력칸 값을 그대로 쓴다
 
     def test_dpapi_password_is_left_alone(self):
-        root, saved = self.run_app({'cert_password': 'dpapi:unreadable'})
-        try:
-            self.assertEqual(saved, [])
-        finally:
-            root.destroy()
+        app, saved = self.migrate({'cert_password': 'dpapi:unreadable'}, '')
+        self.assertEqual(saved, [])
+
+    def test_app_start_restores_then_migrates(self):
+        # 시작 순서(복원 -> 정리)가 바뀌면 예전 값이 입력칸에 채워지기 전에 지워진다.
+        import inspect
+        src = inspect.getsource(APP.App._build)
+        self.assertLess(src.index('_unprotect(self.cfg["cert_password"])'),
+                        src.index('self._migrate_legacy_password()'))
 
     def test_run_does_not_save_when_encryption_fails(self):
         app = Mock()
@@ -1021,15 +1072,6 @@ class NativeModulePreloadTests(unittest.TestCase):
         self.assertIn('win32ui', sys.modules)
         self.assertTrue(all(loaded_on))
 
-    def test_app_calls_preload(self):
-        with patch.object(APP, 'load_config', return_value={}), \
-                patch.object(APP, 'preload_native_modules') as preload:
-            root = APP.App()
-        try:
-            preload.assert_called_once()
-        finally:
-            root.destroy()
-
     def test_crash_log_is_written_under_program_folder(self):
         import faulthandler
         with tempfile.TemporaryDirectory() as tmp, patch.object(APP, 'BASE_DIR', Path(tmp)):
@@ -1044,10 +1086,9 @@ class NativeModulePreloadTests(unittest.TestCase):
 
 class SelectionGuiTests(unittest.TestCase):
     def test_gui_returns_only_checked_item(self):
-        with patch.object(APP, 'load_config', return_value={}):
-            root = APP.App()
-        root.withdraw()
-        root.log = Mock()
+        root = shared_app()
+        # win32ui 는 창을 만들 때 메인 스레드에서 미리 불린다
+        self.assertEqual(_SHARED['preload_calls'], 1)
         items = [dict(year=y, key=str(y), 세목명='Test', 과세대상='Target',
                       관할='District', 부과년월='202501') for y in [2024, 2025]]
         results = []
@@ -1085,28 +1126,23 @@ class SelectionGuiTests(unittest.TestCase):
                 errors.append(exc)
                 root.stop_event.set()
 
-        thread = threading.Thread(target=worker, daemon=True)
-        root.after(0, thread.start)
+        started = []
+        root.after(0, lambda: started.append(start_tcl_thread(worker)))
         root.after(300, choose)
         timeout = root.after(5000, lambda: (errors.append(TimeoutError()),
                                           root.stop_event.set(), root.quit()))
-        try:
-            root.mainloop()
-            root.after_cancel(timeout)
-            thread.join(timeout=1)
-            self.assertFalse(thread.is_alive())
-            self.assertEqual(errors, [])
-            self.assertEqual(results, [items[0]])
-        finally:
-            root.destroy()
+        root.mainloop()
+        root.after_cancel(timeout)
+        thread, handle = started[0]
+        join_tcl_thread(thread, handle)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [items[0]])
 
 
 class SelectAllGuiTests(unittest.TestCase):
     def test_select_all_checks_only_that_year(self):
-        with patch.object(APP, 'load_config', return_value={}):
-            root = APP.App()
-        root.withdraw()
-        root.log = Mock()
+        root = shared_app()
         items = [dict(year=y, key=f'{y}-{i}', 세목명='Test', 과세대상='Target',
                       관할='District', 부과년월='202501')
                  for y, n in [(2024, 2), (2025, 1)] for i in range(n)]
@@ -1138,19 +1174,17 @@ class SelectAllGuiTests(unittest.TestCase):
                 errors.append(exc)
                 root.stop_event.set()
 
-        thread = threading.Thread(target=worker, daemon=True)
-        root.after(0, thread.start)
+        started = []
+        root.after(0, lambda: started.append(start_tcl_thread(worker)))
         root.after(300, choose)
         timeout = root.after(5000, lambda: (errors.append(TimeoutError()),
                                           root.stop_event.set(), root.quit()))
-        try:
-            root.mainloop()
-            root.after_cancel(timeout)
-            thread.join(timeout=1)
-            self.assertEqual(errors, [])
-            self.assertEqual(results, items[:2])
-        finally:
-            root.destroy()
+        root.mainloop()
+        root.after_cancel(timeout)
+        thread, handle = started[0]
+        join_tcl_thread(thread, handle)
+        self.assertEqual(errors, [])
+        self.assertEqual(results, items[:2])
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 # 현재 상태
 
-기준일 2026-09-29. `py -3.12 -m pytest -q` 결과: 테스트 113개 통과, 하위 테스트 3개 통과, 실패·건너뜀 없음(이 PC에 PaddleOCR·ddddocr·Python 3.12/3.14 모두 설치).
+기준일 2026-10-17. `py -3.12 -m pytest -q` 결과: 테스트 134개 통과, 하위 테스트 3개 통과, 실패·건너뜀 없음(이 PC에 PaddleOCR·ddddocr·Python 3.12/3.14 모두 설치).
 
 ## 완료
 
@@ -27,6 +27,9 @@
 | 저장 폴더 열기 버튼 | 구현·테스트 통과 | `OutputFolderTests` |
 | 명단 엑셀 일괄 처리(전 행 검사, 전원 일괄 등록 + 실패 시 한 명씩, 사람별 전체 발급, 실패해도 계속, 결과 요약, 전원 성공 시 명단 삭제) | 구현·테스트 통과(모의 객체·로컬 파일) | `BatchListTests`, `MultiRowDelegateExcelTests`, `BatchWorkerTests`. 실제 위택스에서 여러 행 서식 업로드는 미확인 |
 | 명단 양식 받기(빈 양식 저장·열기) | 구현·테스트 통과 | `BatchTemplateTests` |
+| 등록 전 위임자 목록 확인(이미 등록된 고객은 등록 건너뜀, 일괄은 미등록자만 서식에 넣음, 확인 실패 시 예전처럼 등록) | 구현·테스트 통과(모의 객체·로컬 HTML) | `RegistrationPrecheckTests`, `test_is_delegate_registered_only_reads_the_list`, `test_registered_people_are_excluded_from_bulk_form_but_still_issued` |
+| 과세내역 검색 완료 판정(응답·표 안정 확인, HTTP 오류·직전 연도 표 그대로면 멈춤, 응답 못 보면 고정 대기) | 구현·테스트 통과(로컬 HTML) | `test_search_waits_for_slow_response_instead_of_reading_an_empty_table`, `test_table_left_unchanged_for_another_year_stops`, `test_no_request_falls_back_to_fixed_wait` |
+| 일괄 처리 사람별 발급 전 로그인 확인, 연도 간 중복 납세번호 1건만 유지, 세목 전체 선택 확인 | 구현·테스트 통과 | `SessionAndCollectionTests`, `test_login_is_checked_before_each_person`, `test_missing_or_unreflected_select_all_stops` |
 | 네이티브 충돌 방지(win32ui 메인 스레드 선적재) + 충돌 기록(`logs/crash.log`) | 구현·테스트 통과. 원래 충돌은 재현되지 않아 재발 여부는 실제 실행으로만 확인 가능 | `NativeModulePreloadTests`, `SelectionGuiTests` |
 
 실제 위택스를 상대로 한 끝-끝 자동 검증은 없다(테스트는 오프라인 규칙).
@@ -36,7 +39,9 @@
 1. **여러 명 서식 실제 업로드 확인** — 첫 실제 일괄 실행에서 위택스가 여러 행 위임자 서식을 받아 주는지(검증 통과) 로그로 확인한다. "일괄 등록 실패 … 한 명씩 다시 등록합니다"가 뜨면 여러 행 서식이 거부된 것이므로 원인(셀 형식·행 구조)을 조사한다.
 2. **첫 실제 여러 연도 발급 때 로그 확인** — "체크가 모두 유지됨"(한 번에 신청)인지 "연도별로 따로 신청"인지 보고, 실무 노트에 확정 사실로 적는다. 유지된다면 PDF에 모든 연도 항목이 들어 있는지도 한 번 본다.
 3. **제출 직전 출력 옵션 두 칸(`#txtObrgMarkYn`, `#txtObrgMarkYn2`)의 의미 확인** — 실제 발급 화면에서 라벨을 읽고, 항상 켜는 현재 동작이 업무에 맞는지 세무사가 판단한다.
-4. **남은 테스트 공백** — 공동인증서 창 자동 입력, 위임자 검증 실패 경로, CAPTCHA가 뜬 상태의 위임자 선택 흐름.
+4. **첫 실제 실행에서 검색 응답 감지 확인** — 로그에 "검색 응답을 감지하지 못해"가 반복되면 위택스 검색 요청 형식이 예상과 다른 것이다. 요청 형식을 보고 판정 조건을 고친다(결정 0011). 진단 로그(행 데이터 항목 이름, 페이지 나누기, "총 N건"과 행 수 차이)도 함께 본다.
+5. **이미 등록된 고객이 위임자 목록에 나오는지 확인** — 동의 대기 상태 고객이 목록에 안 나오면 다시 등록하게 된다(결정 0010).
+6. **남은 테스트 공백** — 공동인증서 창 자동 입력, 위임자 검증 실패 경로, CAPTCHA가 뜬 상태의 위임자 선택 흐름.
 
 ## 막힌 것
 

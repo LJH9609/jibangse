@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
+from urllib.parse import quote
 
 # 3.12가 아닌 Python으로 실행됐으면 여기서 3.12로 다시 실행하고 끝난다(EXE는 해당 없음).
 from wetax.python_launcher import reexec_if_needed
@@ -54,6 +55,12 @@ WETAX_LOGIN = "https://www.wetax.go.kr/login.do"
 WETAX_DELEGATE = "https://www.wetax.go.kr/etq/taf/tai/i0201/I020102M01.do"
 WETAX_CERT_APPLY = "https://www.wetax.go.kr/etq/etm/cti/G010301M91.do"   # 지방세 과세증명서 발급신청
 WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문서발급 신청내역
+
+# 과세내역 검색: 검색 요청의 응답을 이 시간까지 기다린다. 못 보면 예전처럼 고정 대기 후 표를 읽는다.
+SEARCH_RESPONSE_TIMEOUT_MS = 15000
+# 위임자 목록 검색: 발급 전 선택은 이 시간, 등록 전 "이미 등록됐는지" 확인은 그보다 짧게 기다린다.
+DELEGATE_SELECT_TIMEOUT_MS = 15000
+DELEGATE_LOOKUP_TIMEOUT_MS = 8000
 
 # 전화/이메일/설정이유 기본값은 서식 3행(010-0000-0000 / dd@naver.com / 신고위임)을 그대로 사용
 
@@ -216,6 +223,8 @@ class WetaxBot:
         self.last_dialog = None
         self.application_ids_before = None
         self.submitted_request_id = None
+        self._last_search_year = None     # 조회 팝업에서 마지막으로 검색한 연도(표 갱신 판정용)
+        self._diag_logged = set()         # 실제 화면 확인용 진단 로그를 한 번만 남기기 위한 표시
 
     # -- 공통 ---------------------------------------------------------------
     def start(self):
@@ -340,6 +349,19 @@ class WetaxBot:
                 return
             time.sleep(0.5)
         raise RuntimeError("로그인 완료를 확인하지 못했습니다.")
+
+    def ensure_logged_in(self):
+        """작업 탭을 메인 화면으로 옮겨 로그인 상태를 확인하고, 풀렸으면 다시 로그인한다.
+        일괄 처리에서 사람 사이에 세션이 끊기면 그 뒤 전원이 실패하므로 사람마다 부른다."""
+        page = self.page
+        page.goto(WETAX_MAIN, wait_until="domcontentloaded")
+        page.wait_for_timeout(300)
+        self.close_popups()
+        self.check_stop()
+        if self.is_logged_in():
+            return
+        self.log("로그인이 풀려 있어 다시 로그인합니다.")
+        self.login()
 
     def _fill_cert_dialog(self, timeout=30) -> bool:
         """'전자 서명 작성' 창 처리. 마우스/포커스를 빼앗지 않는다.
@@ -466,6 +488,8 @@ class WetaxBot:
         self.page.evaluate("""(y) => {
             for (const id of ['bgngTxyr', 'endTxyr']) {
                 const e = document.getElementById(id);
+                if (!e) throw new Error('과세연도 입력칸(#' + id + ')을 찾을 수 없습니다. '
+                    + '위택스 화면이 바뀌었는지 확인해 주세요.');
                 e.value = String(y);
                 e.dispatchEvent(new Event('input', {bubbles: true}));
                 e.dispatchEvent(new Event('change', {bubbles: true}));
@@ -487,10 +511,47 @@ class WetaxBot:
                         관할: cells[2] || '', 부과년월: cells[3] || '', checked: c.checked};
             })""")
 
-    def open_target_search(self, name: str, rrn: str, wait_captcha):
-        """발급신청 페이지 -> 납세자(위임자) 지정 -> 발급대상 조회 팝업 열기(방지문자는 사용자) -> 전국 선택"""
+    def _click_awaiting_response(self, click, pattern, timeout_ms):
+        """click()을 실행하고, 요청 URL이나 본문이 pattern(정규식)에 맞는 XHR/fetch/문서 응답을
+        기다린다. 돌려주는 값은 HTTP 상태코드. 시간 안에 못 보면 None(호출자가 고정 대기 등으로
+        대신한다). 클릭 자체가 실패한 오류는 그대로 올린다."""
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+
+        def matches(response):
+            try:
+                request = response.request
+                if request.resource_type not in ("xhr", "fetch", "document"):
+                    return False
+                return bool(pattern.search(response.url) or pattern.search(request.post_data or ""))
+            except Exception:
+                return False
+
+        clicked = False
+        try:
+            with self.page.expect_response(matches, timeout=timeout_ms) as info:
+                click()
+                clicked = True
+            return info.value.status
+        except BrowserTimeout:
+            if not clicked:
+                raise
+            return None
+
+    def _wait_until_visible(self, locator, timeout_ms) -> bool:
+        """요소가 보일 때까지 0.25초 간격으로 기다린다(매 회 중지 확인)."""
+        deadline = time.monotonic() + timeout_ms / 1000
+        while True:
+            self.check_stop()
+            if locator.is_visible():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            self.page.wait_for_timeout(250)
+
+    def _open_delegate_popup(self, name: str, rrn: str, timeout_ms: int):
+        """발급신청 화면에서 위임자 목록 팝업을 열고 이름+주민번호로 검색한다.
+        (frame_locator, 일치하는 행 locator 또는 None)을 돌려준다. 읽기만 하고 아무것도 바꾸지 않는다."""
         page = self.page
-        self.log("4단계: 과세증명서 발급신청 페이지 이동")
         page.goto(WETAX_CERT_APPLY, wait_until="domcontentloaded")
         page.wait_for_timeout(800)
         self.close_popups()
@@ -504,17 +565,55 @@ class WetaxBot:
         d1, d2 = rrn.split("-")
         fr.locator("#condDlgpNoEnc1").fill(d1)
         fr.locator("#condDlgpNoEnc2").fill(d2)
-        fr.locator("#btnDlgpSearch").click()
+        # 검색 요청(본문이나 주소에 이름이 들어간 요청)의 응답을 보면, 목록이 그려질 때까지만
+        # 짧게 더 기다린다. 응답을 못 보면 예전처럼 timeout_ms 동안 행을 기다린다.
+        pattern = re.compile("|".join(re.escape(s) for s in (name, quote(name))))
+        answered = self._click_awaiting_response(
+            lambda: fr.locator("#btnDlgpSearch").click(), pattern,
+            min(timeout_ms, 5000)) is not None
+        row = self._wait_delegate_row(fr, name, d1, timeout_ms, answered)
+        return fr, row
 
-        # 검색 전부터 DOM에 남아 있는 빈 템플릿 radio가 아니라 검색 결과 행의
-        # 이름/주민번호가 실제로 렌더링될 때까지 기다린다.
-        matching_rows = fr.locator("tr").filter(has_text=name).filter(has_text=d1)
-        try:
-            matching_rows.first.wait_for(state="visible", timeout=15000)
-        except Exception:
+    def _wait_delegate_row(self, fr, name, d1, timeout_ms, answered):
+        """검색 전부터 DOM에 남아 있는 빈 템플릿 radio가 아니라, 이름 셀이 정확히 일치하고
+        주민번호 앞자리가 있는 결과 행이 실제로 그려질 때까지 기다린다. 정확히 일치하는 셀이
+        없으면 이름이 포함된 행(예전 방식)으로 대신한다. 검색 응답을 본 뒤 3초 안에 행이 없으면
+        목록에 없는 것으로 보고 None을 돌려준다."""
+        # :text-is 는 공백을 정리한 뒤 셀 글자 전체가 이름과 같을 때만 맞는다(부분 일치 아님).
+        exact = fr.locator("tr:has(td:text-is(%s))" % json.dumps(name, ensure_ascii=False)
+                           ).filter(has_text=d1)
+        loose = fr.locator("tr").filter(has_text=name).filter(has_text=d1)
+        deadline = time.monotonic() + (3 if answered else timeout_ms / 1000)
+        while True:
+            self.check_stop()
+            if exact.first.is_visible():
+                return exact.first
+            if loose.first.is_visible():
+                self.page.wait_for_timeout(300)
+                if exact.first.is_visible():
+                    return exact.first
+                self.log("이름이 정확히 일치하는 칸은 없어 이름이 포함된 행을 선택합니다.")
+                return loose.first
+            if time.monotonic() >= deadline:
+                return None
+            self.page.wait_for_timeout(250)
+
+    def is_delegate_registered(self, name: str, rrn: str) -> bool:
+        """위임자 목록(발급신청 화면의 납세자 조회 팝업)에서 이름+주민번호로 검색해 행이 있으면
+        True. 읽기만 하므로 등록·제출이 생기지 않는다. 못 찾으면 False(등록 절차로 진행)."""
+        self.log("위임 등록 여부 확인 (위임자 목록 검색)")
+        _, row = self._open_delegate_popup(name, rrn, DELEGATE_LOOKUP_TIMEOUT_MS)
+        return row is not None
+
+    def open_target_search(self, name: str, rrn: str, wait_captcha):
+        """발급신청 페이지 -> 납세자(위임자) 지정 -> 발급대상 조회 팝업 열기(방지문자는 사용자) -> 전국 선택"""
+        page = self.page
+        self.log("4단계: 과세증명서 발급신청 페이지 이동")
+        self._last_search_year = None
+        fr, selected_row = self._open_delegate_popup(name, rrn, DELEGATE_SELECT_TIMEOUT_MS)
+        if selected_row is None:
             raise RuntimeError("위임자 목록에서 해당 납세자를 찾지 못했습니다. (위임 등록/동의 상태 확인)")
 
-        selected_row = matching_rows.first
         selected_radio = selected_row.locator(
             "input[name=rdo_tbl_listDlgpUser]"
         ).first
@@ -561,9 +660,9 @@ class WetaxBot:
 
         self.log("발급대상 조회")
         page.click("#btnTxtDtcn")
-        page.wait_for_timeout(1000)
         ctpv = page.locator("#ctpv")
-        if not ctpv.is_visible():
+        # 팝업이 단지 늦게 열리는 경우를 CAPTCHA로 오판하지 않도록 3초까지 지켜본다.
+        if not self._wait_until_visible(ctpv, 3000):
             self.log("자동입력 방지문자 감지됨 - 자동 풀이를 시도합니다.")
             solved = False
             try:
@@ -589,20 +688,128 @@ class WetaxBot:
         self.log("관할자치단체: 전국 / 세목: 전체")
         page.select_option("#ctpv", "99999")
         page.wait_for_timeout(800)
-        page.evaluate("""() => {
+        self._select_all_tax_kinds()
+
+    def _select_all_tax_kinds(self, timeout_ms=10000):
+        """세목 '전체 선택'을 켜고 실제로 켜졌는지 확인한다. 확인되지 않으면 일부 세목만 조회되어
+        항목이 조용히 빠질 수 있으므로 멈춘다(조회 단계라 재시도 대상)."""
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+
+        select_all = self.page.locator("#ms-selectall")
+        try:
+            select_all.wait_for(state="attached", timeout=timeout_ms)
+        except BrowserTimeout:
+            raise RuntimeError("세목 전체 선택 칸(#ms-selectall)을 찾지 못했습니다. 위택스 화면을 확인해 주세요.")
+        self.page.evaluate("""() => {
             const all = document.querySelector('#ms-selectall');
             if (all && !all.checked) all.click();
         }""")
+        self.page.wait_for_timeout(500)
+        if not select_all.is_checked():
+            raise RuntimeError("세목 전체 선택이 반영되지 않았습니다. 화면에서 세목 목록을 확인해 주세요.")
 
     def search_year(self, year: int):
-        """팝업에서 단일 연도(y~y)로 검색 후 결과 행 반환"""
+        """팝업에서 단일 연도(y~y)로 검색 후 결과 행 반환.
+        고정 시간 대기가 아니라 (1) 검색 요청의 응답을 보고 (2) 표가 두 번 연속 같게 읽힐 때까지
+        기다린 뒤 읽는다. 다른 연도를 검색했는데 표가 그대로이면 멈춘다(이전 연도 행을 이번
+        연도 결과로 잘못 붙이지 않기 위해서). 0건은 정상 결과다."""
         self.check_stop()
         self._set_search_year(year)
-        self.page.click("#btnSearchTxtDtcn")
-        self.page.wait_for_timeout(2500)
-        rows = self._read_search_rows()
+        before = self._mark_search_rows()
+        self.last_dialog = None
+        pattern = re.compile(r"(?<!\d)%d(?!\d)" % year)
+        status = self._click_awaiting_response(
+            lambda: self.page.click("#btnSearchTxtDtcn"), pattern, SEARCH_RESPONSE_TIMEOUT_MS)
+        if status is None:
+            self.log(f"{year}년 검색 응답을 감지하지 못해 고정 대기 후 표를 읽습니다.")
+            self.page.wait_for_timeout(2500)
+        elif status >= 400:
+            raise RuntimeError(f"{year}년 검색 요청이 실패했습니다 (HTTP {status}). 잠시 후 다시 조회해 주세요.")
+        rows = self._settle_search_rows()
+        keys = [r["key"] for r in rows]
+        if (before and keys == before and self._last_search_year not in (None, year)
+                and self._stale_rows_remain()):
+            note = f" (위택스 안내: {self.last_dialog})" if self.last_dialog else ""
+            raise RuntimeError(
+                f"{year}년 검색 결과가 갱신되지 않아 {self._last_search_year}년 결과를 읽을 뻔했습니다."
+                f"{note} 다시 조회해 주세요.")
+        self._last_search_year = year
+        self._log_search_diagnostics(year, rows)
         self.log(f"{year}년 조회 결과 {len(rows)}건")
         return rows
+
+    def _mark_search_rows(self):
+        """지금 표에 있는 결과 행에 표시를 남기고 그 키 목록을 돌려준다.
+        검색 뒤에도 표시가 남아 있고 키가 같으면 표가 갱신되지 않은 것이다."""
+        try:
+            keys = [r["key"] for r in self._read_search_rows()]
+        except Exception:
+            keys = []
+        self.page.evaluate("""() => {
+            for (const c of document.querySelectorAll('input[name=chkItem]')) {
+                const row = c.closest('tr');
+                if (row) row.setAttribute('data-wetax-stale', '1');
+            }
+        }""")
+        return keys
+
+    def _stale_rows_remain(self) -> bool:
+        return bool(self.page.evaluate(
+            "() => !!document.querySelector('tr[data-wetax-stale] input[name=chkItem]')"))
+
+    def _settle_search_rows(self, timeout_ms=5000):
+        """결과 표가 두 번 연속(0.3초 간격) 같게 읽힐 때까지 기다린 뒤 돌려준다.
+        그리는 도중의 반쪽짜리 표를 읽지 않기 위해서다."""
+        from playwright.sync_api import Error as BrowserError
+
+        deadline = time.monotonic() + timeout_ms / 1000
+        last_keys, last_error = None, None
+        while True:
+            self.check_stop()
+            rows = None
+            try:
+                rows = self._read_search_rows()
+            except BrowserError as exc:          # 행 데이터가 아직 안 붙은 상태 등
+                last_error = exc
+            if rows is not None:
+                keys = [r["key"] for r in rows]
+                if keys == last_keys:
+                    return rows
+                last_keys = keys
+            if time.monotonic() >= deadline:
+                if rows is None and last_error is not None:
+                    raise last_error
+                raise RuntimeError("검색 결과 표가 계속 바뀌어 읽지 못했습니다. 다시 조회해 주세요.")
+            self.page.wait_for_timeout(300)
+
+    def _log_search_diagnostics(self, year, rows):
+        """실제 위택스 화면으로만 확인할 수 있는 사실을 로그에 남긴다(값은 남기지 않는다).
+        - 행 데이터의 항목 이름: 연도 항목이 있으면 범위 검색 1회로 바꿀 수 있다.
+        - 페이지 나누기 흔적·'총 N건' 문구와 읽은 행 수의 차이: 한 페이지만 읽고 있는지 확인."""
+        try:
+            info = self.page.evaluate("""() => {
+                const first = document.querySelector('input[name=chkItem]');
+                const row = first && first.closest('tr');
+                const data = row && window.jQuery ? window.jQuery(row).data('rowData') : null;
+                const pop = document.querySelector('#popTxtDtcn');
+                const text = pop ? (pop.innerText || '').replace(/\\s+/g, ' ') : '';
+                const total = text.match(/총\\s*([\\d,]+)\\s*건/);
+                const paging = pop && pop.querySelector(
+                    '[class*=paging], [class*=pagination], [class*=pager], [id*=paging], [id*=pagination]');
+                return {keys: data ? Object.keys(data) : [], total: total ? total[1] : null,
+                        paging: !!paging};
+            }""")
+        except Exception:
+            return
+        if info["keys"] and "keys" not in self._diag_logged:
+            self._diag_logged.add("keys")
+            self.log("과세내역 행 데이터 항목(실제 화면 확인용): " + ", ".join(info["keys"]))
+        if info["paging"] and "paging" not in self._diag_logged:
+            self._diag_logged.add("paging")
+            self.log("조회 팝업에 페이지 나누기 요소가 있습니다 - 한 페이지만 읽고 있는지 확인이 필요합니다.")
+        if info["total"] and int(info["total"].replace(",", "")) != len(rows):
+            self.log(f"{year}년 안내 문구 '총 {info['total']}건'과 읽은 행 수 {len(rows)}건이 다릅니다"
+                     " - 페이지 나누기 여부를 확인하세요.")
 
     def query_tax_items(self, name, rrn, years, wait_captcha):
         """조회 화면을 복구해 최대 3회 시도한다. 등록/발급은 반복하지 않는다."""
@@ -635,12 +842,20 @@ class WetaxBot:
                     self.page.wait_for_timeout(250)
 
     def collect_tax_items(self, years):
-        """연도별로 각각 검색해 항목 목록을 모은다. 팝업은 열어 둔 채로 둔다."""
-        items = []
+        """연도별로 각각 검색해 항목 목록을 모은다. 팝업은 열어 둔 채로 둔다.
+        같은 납세번호가 두 연도에 나오면(연도 필터가 안 먹었거나 과세연도·부과연도가 겹침)
+        처음 나온 연도에만 둔다. 발급은 납세번호로 하므로 빠지는 항목은 없다."""
+        items, seen, repeated = [], set(), 0
         for y in years:
             for r in self.search_year(y):
+                if r["key"] in seen:
+                    repeated += 1
+                    continue
+                seen.add(r["key"])
                 r["year"] = y
                 items.append(r)
+        if repeated:
+            self.log(f"다른 연도에서 이미 조회된 항목 {repeated}건은 한 번만 표시합니다 (같은 납세번호).")
         return items
 
     def issue_selected(self, selected):
@@ -1190,7 +1405,9 @@ class App(tk.Tk):
         self.cfg["year1"], self.cfg["year2"] = y1, y2
 
         self._store_settings(pw, cert_index)
-        self._start_job(self._worker, (name, rrn, pw, cert_index))
+        # 단계 체크 값은 메인 스레드에서 읽어 넘긴다(브라우저 스레드는 Tk 변수를 만지지 않는다).
+        self._start_job(self._worker, (name, rrn, pw, cert_index,
+                                       self.do_delegate_var.get(), self.do_issue_var.get()))
 
     def _cert_index(self):
         try:
@@ -1240,7 +1457,8 @@ class App(tk.Tk):
             return
         cert_index = self._cert_index()
         self._store_settings(pw, cert_index)
-        self._start_job(self._batch_worker, (people, Path(path), pw, cert_index))
+        self._start_job(self._batch_worker, (people, Path(path), pw, cert_index,
+                                             self.do_delegate_var.get(), self.do_issue_var.get()))
 
     def _store_settings(self, pw, cert_index):
         self.cfg["cert_index"] = cert_index
@@ -1491,20 +1709,22 @@ class App(tk.Tk):
         self.bot.start()
         return self.bot
 
-    def _worker(self, name, rrn, pw, cert_index):
+    def _worker(self, name, rrn, pw, cert_index, do_delegate, do_issue):
         pdfs = []
         try:
-            if self.do_issue_var.get():
+            if do_issue:
                 # OCR 모델 초기화가 느리므로 로그인/위임 단계 동안 백그라운드에서 미리 준비한다
                 threading.Thread(target=warm_up_solver, daemon=True).start()
             bot = self._ensure_bot(pw, cert_index)
 
             bot.login()
-            if self.do_delegate_var.get():
-                self._register_with_temporary_excel(bot, name, rrn)
-            else:
+            if not do_delegate:
                 self.log("3단계(위임자 등록) 건너뜀")
-            if self.do_issue_var.get():
+            elif self._already_registered(bot, name, rrn):
+                self.log("이미 위임 등록된 고객입니다. 등록을 건너뜁니다.")
+            else:
+                self._register_with_temporary_excel(bot, name, rrn)
+            if do_issue:
                 items = bot.query_tax_items(name, rrn, self.years, self._ask_captcha)
                 if not items:
                     raise RuntimeError("조회된 과세내역이 없습니다.")
@@ -1542,27 +1762,29 @@ class App(tk.Tk):
                                self.batch_btn.configure(state="normal"),
                                self.stop_btn.configure(state="disabled")))
 
-    def _batch_worker(self, people, source, pw, cert_index):
+    def _batch_worker(self, people, source, pw, cert_index, do_delegate, do_issue):
         """명단의 사람마다 등록/발급한다. 한 사람이 실패해도 다음 사람으로 넘어간다."""
         results = {}          # 명단 순번 -> (상태, 설명)
         stopped = False
         fatal = None
         try:
-            if self.do_issue_var.get():
+            if do_issue:
                 threading.Thread(target=warm_up_solver, daemon=True).start()
             bot = self._ensure_bot(pw, cert_index)
             bot.login()
-            if self.do_delegate_var.get():
+            if do_delegate:
                 self._register_batch(bot, people, results)
             for i, person in enumerate(people):
                 if i in results:
                     continue                      # 등록 실패한 사람은 발급하지 않는다
-                if not self.do_issue_var.get():
+                if not do_issue:
                     results[i] = ("완료", "위임자 등록")
                     continue
                 self.log(f"[{i + 1}/{len(people)}] {person.name} 발급 시작")
                 pdfs = []
                 try:
+                    # 세션이 끊겼으면 여기서 다시 로그인한다(안 하면 뒤 사람 전원이 실패한다).
+                    bot.ensure_logged_in()
                     items = bot.query_tax_items(person.name, person.rrn, person.years, self._ask_captcha)
                     if not items:
                         results[i] = ("발급 없음", "조회된 과세내역 없음")
@@ -1588,23 +1810,44 @@ class App(tk.Tk):
             self._finish_batch(people, source, results, stopped, fatal)
             self._reset_buttons()
 
+    def _already_registered(self, bot, name, rrn) -> bool:
+        """위임자 목록에 이미 있으면 True. 확인 자체가 실패하면(화면 변경 등) 예전처럼 등록을
+        진행하도록 False를 돌려준다. 중지 요청은 그대로 올린다."""
+        try:
+            return bot.is_delegate_registered(name, rrn)
+        except StopRequested:
+            raise
+        except Exception as e:
+            self.log(f"위임 등록 여부를 확인하지 못해 등록을 진행합니다: {e}")
+            return False
+
     def _register_batch(self, bot, people, results):
-        """명단 전체를 한 서식으로 등록하고, 실패하면 사람마다 따로 등록해 문제를 가려낸다."""
-        self.log(f"2단계: 위임자 {len(people)}명 일괄 등록 서식 생성")
-        xlsx = make_delegate_excel_rows([(p.name, p.rrn) for p in people])
+        """이미 등록된 사람은 빼고, 나머지를 한 서식으로 등록한다. 실패하면 사람마다 따로
+        등록해 문제를 가려낸다."""
+        todo = []
+        for i, person in enumerate(people):
+            if self._already_registered(bot, person.name, person.rrn):
+                self.log(f"{person.name}: 이미 위임 등록됨 - 등록 건너뜀")
+            else:
+                todo.append((i, person))
+        self.log(f"2단계: 위임자 {len(people)}명 중 이미 등록 {len(people) - len(todo)}명, "
+                 f"신규 등록 {len(todo)}명")
+        if not todo:
+            return
+        xlsx = make_delegate_excel_rows([(p.name, p.rrn) for _, p in todo])
         try:
             bot.register_delegate(xlsx)
             return
         except StopRequested:
             raise
         except Exception as e:
-            if len(people) == 1:
-                results[0] = ("실패", f"위임자 등록: {e}")
+            if len(todo) == 1:
+                results[todo[0][0]] = ("실패", f"위임자 등록: {e}")
                 return
             self.log(f"일괄 등록 실패({e}) - 한 명씩 다시 등록합니다.")
         finally:
             self._delete_temp_excel(xlsx)
-        for i, person in enumerate(people):
+        for i, person in todo:
             try:
                 self._register_with_temporary_excel(bot, person.name, person.rrn)
             except StopRequested:

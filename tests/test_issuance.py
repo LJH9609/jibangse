@@ -2,9 +2,11 @@
 import base64
 import html
 import importlib.util
+import json
 import sys
 import threading
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -117,7 +119,7 @@ class TemporaryExcelTests(unittest.TestCase):
         app.do_issue_var.get.return_value = False
         with patch.object(APP, 'WetaxBot') as bot_type, patch.object(APP, 'make_delegate_excel') as make:
             bot_type.return_value.ctx.pages = []
-            APP.App._worker(app, '테스트', '', '', 1)
+            APP.App._worker(app, '테스트', '', '', 1, False, False)
             make.assert_not_called()
             app._register_with_temporary_excel.assert_not_called()
 
@@ -210,9 +212,10 @@ class SearchRetryTests(unittest.TestCase):
         self.bot.ctx = Mock(pages=[])
         self.bot.open_target_search.side_effect = [RuntimeError('temporary'), None]
         app._ensure_bot.return_value = self.bot
+        app._already_registered.return_value = False
         app._issue.side_effect = lambda *args: APP.App._issue(app, *args)
         with patch.object(APP.threading, 'Thread'):
-            APP.App._worker(app, '테스트', '000000-0000000', '', 1)
+            APP.App._worker(app, '테스트', '000000-0000000', '', 1, True, True)
         app._register_with_temporary_excel.assert_called_once()
         self.assertEqual(self.bot.open_target_search.call_count, 2)
         self.bot.issue_selected.assert_called_once_with([{'key': 'A'}])
@@ -227,7 +230,7 @@ class SearchRetryTests(unittest.TestCase):
         self.bot.close = Mock()
         self.bot.query_tax_items = Mock(return_value=[{'key': 'A'}])
         with patch.object(APP.threading, 'Thread'):
-            APP.App._worker(app, '테스트', '000000-0000000', '', 1)
+            APP.App._worker(app, '테스트', '000000-0000000', '', 1, False, True)
         self.bot.close.assert_not_called()
 
 
@@ -429,7 +432,7 @@ class MultiYearIssuanceTests(unittest.TestCase):
         app._issue.side_effect = issue
         app.after.side_effect = lambda delay, callback: callback()
         with patch.object(APP.threading, 'Thread'), patch.object(APP.messagebox, 'showerror') as error:
-            APP.App._worker(app, 'Test User', '000000-0000000', '', 1)
+            APP.App._worker(app, 'Test User', '000000-0000000', '', 1, False, True)
         message = error.call_args.args[1]
         self.assertIn('2025 failed', message)
         self.assertIn('2024년.pdf', message)
@@ -581,7 +584,7 @@ class ApplicationTableTests(unittest.TestCase):
         self.bot.ctx = self.page.context
         self.page.set_content('''
             <input id="bgngTxyr"><input id="endTxyr">
-            <button id="btnSearchTxtDtcn">Search</button>
+            <button id="btnSearchTxtDtcn" onclick="fetch('/search?bgngTxyr=2025&endTxyr=2025')">Search</button>
             <table><tbody>
             <tr><td><input name="chkItem" type="checkbox"></td>
             <td>A</td><td>Target</td><td>District</td><td>202501</td></tr>
@@ -810,33 +813,165 @@ class WetaxFlowTests(unittest.TestCase):
         self.assertEqual(self.page.evaluate('window.registered'),
                          {'kind': '02', 'file': 'upload.xlsx', 'agreed': True})
 
-    def test_delegate_selection_picks_matching_row_and_opens_search(self):
+    ROW = ("<tr><td><input type=radio name=rdo_tbl_listDlgpUser id={id} style=display:none>"
+           "<label for={id}>선택</label></td><td>{name}</td><td>{rrn}-*******</td></tr>")
+
+    def delegate_page(self, rows, popup_delay_ms=0):
+        """위임자 목록 팝업(iframe)과 발급대상 조회 팝업을 흉내 낸다. 목록 검색 버튼은 이름이 든
+        fetch 요청의 응답이 온 뒤에 rows(HTML)를 표에 붙인다 - 실제 위택스처럼 응답 뒤에 그려진다."""
+        rows_js = json.dumps(rows).replace('"', '&quot;')
         frame = (
             "<input id='condDlgpNm'><input id='condDlgpNoEnc1'><input id='condDlgpNoEnc2'>"
             "<table><tbody id='rows'>"
             "<tr style='display:none'><td><input type='radio' name='rdo_tbl_listDlgpUser' id='tpl'></td></tr>"
             "</tbody></table>"
-            "<button id='btnDlgpSearch' onclick=\"document.getElementById('rows').insertAdjacentHTML('beforeend',"
-            "'<tr><td><input type=radio name=rdo_tbl_listDlgpUser id=r1 style=display:none><label for=r1>선택</label></td><td>다른사람</td><td>111111-*******</td></tr>'"
-            "+'<tr><td><input type=radio name=rdo_tbl_listDlgpUser id=r2 style=display:none><label for=r2>선택</label></td><td>테스트</td><td>000000-*******</td></tr>')\">조회</button>"
+            "<button id='btnDlgpSearch' onclick=\"fetch('/dlgp?nm=' + encodeURIComponent("
+            "document.getElementById('condDlgpNm').value)).then(() => "
+            "document.getElementById('rows').insertAdjacentHTML('beforeend', " + rows_js + "))\">조회</button>"
             "<button id='btnDlgpSelect' onclick=\"parent.window.chosen = document.querySelector('input:checked').id;"
             "parent.document.querySelector('iframe').style.display='none'\">선택</button>"
         )
-        self.serve(f'''
+        show = "document.getElementById('pop').style.display='block'"
+        if popup_delay_ms:
+            show = f"setTimeout(() => {show}, {popup_delay_ms})"
+        return f'''
             <button id="btnDlgpLst">납세자 조회</button>
             <iframe name="cmnPopup_dlgp" srcdoc="{html.escape(frame, quote=True)}"></iframe>
-            <button id="btnTxtDtcn" onclick="document.getElementById('pop').style.display='block'">발급대상 조회</button>
+            <button id="btnTxtDtcn" onclick="{show}">발급대상 조회</button>
             <div id="pop" style="display:none">
               <select id="ctpv"><option value="11">서울</option><option value="99999">전국</option></select>
               <input id="ms-selectall" type="checkbox">
             </div>
-        ''')
+        '''
+
+    def test_delegate_selection_picks_matching_row_and_opens_search(self):
+        self.serve(self.delegate_page(self.ROW.format(id='r1', name='다른사람', rrn='111111')
+                                      + self.ROW.format(id='r2', name='테스트', rrn='000000')))
         wait_captcha = Mock()
         self.bot.open_target_search('테스트', '000000-0000000', wait_captcha)
         self.assertEqual(self.page.evaluate('window.chosen'), 'r2')
         self.assertEqual(self.page.input_value('#ctpv'), '99999')
         self.assertTrue(self.page.is_checked('#ms-selectall'))
         wait_captcha.assert_not_called()
+
+    def test_exact_name_cell_beats_row_that_merely_contains_the_name(self):
+        self.serve(self.delegate_page(self.ROW.format(id='r1', name='테스트맨', rrn='000000')
+                                      + self.ROW.format(id='r2', name='테스트', rrn='000000')))
+        self.bot.open_target_search('테스트', '000000-0000000', Mock())
+        self.assertEqual(self.page.evaluate('window.chosen'), 'r2')
+
+    def test_is_delegate_registered_only_reads_the_list(self):
+        self.serve(self.delegate_page(self.ROW.format(id='r1', name='테스트', rrn='000000')))
+        self.assertTrue(self.bot.is_delegate_registered('테스트', '000000-0000000'))
+        self.assertIsNone(self.page.evaluate('window.chosen'))     # [선택]을 누르지 않는다
+        self.serve(self.delegate_page(self.ROW.format(id='r1', name='다른사람', rrn='000000')))
+        started = time.monotonic()
+        self.assertFalse(self.bot.is_delegate_registered('테스트', '000000-0000000'))
+        self.assertLess(time.monotonic() - started, 7)             # 응답을 본 뒤 3초 안에 '없음' 판정
+
+    def test_slow_popup_is_not_mistaken_for_captcha(self):
+        del self.page.wait_for_timeout                              # 실제 시간 흐름이 필요하다
+        self.serve(self.delegate_page(self.ROW.format(id='r1', name='테스트', rrn='000000'),
+                                      popup_delay_ms=1500))
+        wait_captcha = Mock()
+        with patch.object(APP, 'solve_and_fill_captcha') as solve:
+            self.bot.open_target_search('테스트', '000000-0000000', wait_captcha)
+        solve.assert_not_called()
+        wait_captcha.assert_not_called()
+        self.assertEqual(self.page.input_value('#ctpv'), '99999')
+
+    def test_missing_or_unreflected_select_all_stops(self):
+        self.serve('<select id="ctpv"><option value="99999">전국</option></select>')
+        self.page.goto('https://test.invalid/apply')
+        with self.assertRaisesRegex(RuntimeError, 'ms-selectall'):
+            self.bot._select_all_tax_kinds(timeout_ms=300)
+        self.serve('<input id="ms-selectall" type="checkbox" onclick="return false">')
+        self.page.goto('https://test.invalid/apply')
+        with self.assertRaisesRegex(RuntimeError, '반영되지 않았습니다'):
+            self.bot._select_all_tax_kinds(timeout_ms=300)
+
+    # -- 과세내역 검색: 응답과 표 갱신을 보고 읽는다 -----------------------------------------
+    def search_page(self, data, *, delay_ms=0, rerender=True, initial=None):
+        """발급대상 조회 팝업의 연도별 검색을 흉내 낸다. 검색 버튼은 delay_ms 뒤 연도가 든 fetch
+        요청을 보내고, 응답이 오면 표를 다시 그린다(rerender=False면 요청만 보내고 표는 그대로)."""
+        return f'''
+            <input id="bgngTxyr"><input id="endTxyr">
+            <button id="btnSearchTxtDtcn">검색</button>
+            <div id="popTxtDtcn"><table><tbody id="rows"></tbody></table></div>
+            <script>
+              const DATA = {json.dumps(data)};
+              window.jQuery = row => ({{data: () => row.fixtureData}});
+              function render(year) {{
+                const body = document.getElementById('rows');
+                body.innerHTML = '';
+                for (const [id, label] of (DATA[year] || [])) {{
+                  const row = body.insertRow();
+                  row.innerHTML = '<td><input type=checkbox name=chkItem></td><td>' + label
+                    + '</td><td>Target</td><td>District</td><td>' + year + '01</td>';
+                  row.fixtureData = {{txpmNo: id}};
+                }}
+              }}
+              if ({json.dumps(initial)}) render({json.dumps(initial)});
+              document.getElementById('btnSearchTxtDtcn').onclick = () => {{
+                const year = document.getElementById('bgngTxyr').value;
+                setTimeout(() => fetch('/search?bgngTxyr=' + year + '&endTxyr=' + year)
+                  .then(() => {{ if ({json.dumps(rerender)}) render(year); }}), {delay_ms});
+              }};
+            </script>
+        '''
+
+    def search_keys(self, year):
+        return [r['key'] for r in self.bot.search_year(year)]
+
+    def test_search_waits_for_slow_response_instead_of_reading_an_empty_table(self):
+        del self.page.wait_for_timeout
+        # 예전 고정 대기(2.5초)보다 늦게 응답하면 빈 표를 0건으로 읽었다.
+        self.serve(self.search_page({'2025': [['t1', '재산세']]}, delay_ms=3000))
+        self.page.goto('https://test.invalid/apply')
+        self.assertEqual(self.search_keys(2025), ['txpm:t1'])
+
+    def test_table_left_unchanged_for_another_year_stops(self):
+        self.serve(self.search_page({'2024': [['t1', '재산세']]}, rerender=False, initial='2024'))
+        self.page.goto('https://test.invalid/apply')
+        self.assertEqual(self.search_keys(2024), ['txpm:t1'])
+        with self.assertRaisesRegex(RuntimeError, '갱신되지 않아'):
+            self.bot.search_year(2025)
+
+    def test_same_year_search_may_show_the_same_table(self):
+        self.serve(self.search_page({'2025': [['t1', '재산세']]}, rerender=False, initial='2025'))
+        self.page.goto('https://test.invalid/apply')
+        self.assertEqual(self.search_keys(2025), ['txpm:t1'])
+        self.assertEqual(self.search_keys(2025), ['txpm:t1'])
+
+    def test_empty_result_after_response_is_zero_rows(self):
+        self.serve(self.search_page({'2024': [['t1', '재산세']], '2025': []}, initial='2024'))
+        self.page.goto('https://test.invalid/apply')
+        self.assertEqual(self.search_keys(2025), [])
+
+    def test_failed_search_response_stops(self):
+        self.serve(self.search_page({'2025': [['t1', '재산세']]}))
+        self.context.route('**/search*', lambda route: route.fulfill(status=500, body='error'))
+        self.page.goto('https://test.invalid/apply')
+        with self.assertRaisesRegex(RuntimeError, 'HTTP 500'):
+            self.bot.search_year(2025)
+
+    def test_no_request_falls_back_to_fixed_wait(self):
+        self.serve('''
+            <input id="bgngTxyr"><input id="endTxyr"><button id="btnSearchTxtDtcn">검색</button>
+            <table><tbody><tr><td><input type=checkbox name=chkItem></td><td>A</td><td>T</td>
+            <td>D</td><td>202501</td></tr></tbody></table>''')
+        self.page.goto('https://test.invalid/apply')
+        with patch.object(APP, 'SEARCH_RESPONSE_TIMEOUT_MS', 300):
+            self.assertEqual(len(self.bot.search_year(2025)), 1)
+        self.assertTrue(any('고정 대기' in str(c.args[0]) for c in self.bot.log.call_args_list))
+
+    def test_missing_year_inputs_report_in_korean(self):
+        from playwright.sync_api import Error
+        self.serve('<button id="btnSearchTxtDtcn">검색</button>')
+        self.page.goto('https://test.invalid/apply')
+        with self.assertRaises(Error) as caught:
+            self.bot.search_year(2025)
+        self.assertIn('과세연도 입력칸', str(caught.exception))
 
 
 class BatchListTests(unittest.TestCase):
@@ -977,7 +1112,9 @@ class BatchWorkerTests(unittest.TestCase):
         self.app.after.side_effect = lambda delay, callback: callback()
         self.app._register_batch.side_effect = lambda *a: APP.App._register_batch(self.app, *a)
         self.app._finish_batch.side_effect = lambda *a: APP.App._finish_batch(self.app, *a)
+        self.app._already_registered.side_effect = lambda *a: APP.App._already_registered(self.app, *a)
         self.bot = Mock()
+        self.bot.is_delegate_registered.return_value = False      # 기본: 아무도 등록돼 있지 않다
         self.app._ensure_bot.return_value = self.bot
         self.bot.query_tax_items.return_value = [dict(year=2025, key='A')]
 
@@ -995,7 +1132,7 @@ class BatchWorkerTests(unittest.TestCase):
                 patch.object(APP.messagebox, 'showwarning') as warn:
             make_rows.return_value = Mock()
             make_one.return_value = Mock()
-            APP.App._batch_worker(self.app, self.people, source, 'pw', 1)
+            APP.App._batch_worker(self.app, self.people, source, 'pw', 1, True, True)
             self.make_rows, self.make_one = make_rows, make_one
             return info, warn
 
@@ -1054,6 +1191,113 @@ class BatchWorkerTests(unittest.TestCase):
         self.assertIn('중지', message)
         self.assertIn('4행 다: 미처리', message)
         self.assertEqual(self.bot.query_tax_items.call_count, 2)
+
+    def test_registered_people_are_excluded_from_bulk_form_but_still_issued(self):
+        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: pdfs.append(Path('x.pdf'))
+        self.bot.is_delegate_registered.side_effect = lambda name, rrn: name == '나'
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+            self.assertFalse(source.exists())
+        self.make_rows.assert_called_once_with([('가', '000000-0000001'), ('다', '000000-0000003')])
+        self.bot.register_delegate.assert_called_once()
+        self.assertEqual([c.args[0] for c in self.bot.query_tax_items.call_args_list], ['가', '나', '다'])
+        self.assertIn('완료 3명', info.call_args.args[1])
+
+    def test_everyone_registered_skips_upload(self):
+        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: pdfs.append(Path('x.pdf'))
+        self.bot.is_delegate_registered.return_value = True
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+        self.make_rows.assert_not_called()
+        self.bot.register_delegate.assert_not_called()
+        self.assertEqual(self.bot.query_tax_items.call_count, 3)
+
+    def test_single_unregistered_person_failure_is_recorded_on_their_row(self):
+        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: None
+        self.bot.is_delegate_registered.side_effect = lambda name, rrn: name != '다'
+        self.bot.register_delegate.side_effect = RuntimeError('위임자 검증 실패')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+        self.assertEqual([c.args[0] for c in self.bot.query_tax_items.call_args_list], ['가', '나'])
+        self.assertIn('4행 다: 실패 - 위임자 등록: 위임자 검증 실패', warn.call_args.args[1])
+        self.bot.register_delegate.assert_called_once()        # 한 명뿐이면 한 명씩 재등록도 없다
+
+    def test_lookup_failure_registers_as_before(self):
+        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: None
+        self.bot.is_delegate_registered.side_effect = RuntimeError('팝업 없음')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            self.run_batch(source)
+        self.make_rows.assert_called_once_with([(p.name, p.rrn) for p in self.people])
+
+    def test_login_is_checked_before_each_person(self):
+        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: None
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            self.run_batch(source)
+        self.assertEqual(self.bot.ensure_logged_in.call_count, 3)
+
+
+class RegistrationPrecheckTests(unittest.TestCase):
+    """등록 전에 위임자 목록을 읽어, 이미 등록된 고객은 등록을 건너뛴다."""
+
+    def run_worker(self, app, bot):
+        app.years = [2025]
+        app._ensure_bot.return_value = bot
+        with patch.object(APP.threading, 'Thread'):
+            APP.App._worker(app, '테스트', '000000-0000000', '', 1, True, False)
+
+    def test_registered_customer_is_not_registered_again(self):
+        app, bot = Mock(), Mock()
+        app._already_registered.return_value = True
+        self.run_worker(app, bot)
+        app._register_with_temporary_excel.assert_not_called()
+        bot.query_tax_items.assert_not_called()
+
+    def test_unregistered_customer_is_registered(self):
+        app, bot = Mock(), Mock()
+        app._already_registered.return_value = False
+        self.run_worker(app, bot)
+        app._register_with_temporary_excel.assert_called_once_with(bot, '테스트', '000000-0000000')
+
+    def test_lookup_result_failure_and_stop(self):
+        app, bot = Mock(), Mock()
+        bot.is_delegate_registered.return_value = True
+        self.assertTrue(APP.App._already_registered(app, bot, '테스트', '000000-0000000'))
+        bot.is_delegate_registered.side_effect = RuntimeError('popup missing')
+        self.assertFalse(APP.App._already_registered(app, bot, '테스트', '000000-0000000'))
+        bot.is_delegate_registered.side_effect = APP.StopRequested()
+        with self.assertRaises(APP.StopRequested):
+            APP.App._already_registered(app, bot, '테스트', '000000-0000000')
+
+
+class SessionAndCollectionTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = APP.WetaxBot(Mock(), '', stop_event=threading.Event())
+        self.bot.page = Mock()
+        self.bot.login = Mock()
+
+    def test_ensure_logged_in_only_logs_in_when_session_is_gone(self):
+        self.bot.is_logged_in = Mock(return_value=True)
+        self.bot.ensure_logged_in()
+        self.bot.login.assert_not_called()
+        self.bot.is_logged_in.return_value = False
+        self.bot.ensure_logged_in()
+        self.bot.login.assert_called_once()
+
+    def test_item_seen_in_two_years_is_kept_once(self):
+        self.bot.search_year = Mock(side_effect=[[dict(key='A'), dict(key='B')],
+                                                 [dict(key='B'), dict(key='C')]])
+        items = self.bot.collect_tax_items([2024, 2025])
+        self.assertEqual([(i['key'], i['year']) for i in items], [('A', 2024), ('B', 2024), ('C', 2025)])
 
 
 class NativeModulePreloadTests(unittest.TestCase):

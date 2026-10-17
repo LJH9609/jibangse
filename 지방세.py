@@ -58,9 +58,13 @@ WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문�
 
 # 과세내역 검색: 검색 요청의 응답을 이 시간까지 기다린다. 못 보면 예전처럼 고정 대기 후 표를 읽는다.
 SEARCH_RESPONSE_TIMEOUT_MS = 15000
-# 위임자 목록 검색: 발급 전 선택은 이 시간, 등록 전 "이미 등록됐는지" 확인은 그보다 짧게 기다린다.
+# 위임자 목록 검색: 발급 전 선택은 응답을 봤어도 이 시간까지 행을 기다린다(여기서 "없음"은 오류라
+# 빨리 끝내 봐야 이득이 없다).
 DELEGATE_SELECT_TIMEOUT_MS = 15000
+# 등록 전 "이미 등록됐는지" 확인은 더 짧게 기다리고, 검색 응답을 본 뒤에는 ABSENT 시간 안에 행이 없으면
+# "없음"으로 본다. 여기서 "없음"은 예전과 같은 등록 진행으로 이어질 뿐이라 짧아도 안전하다.
 DELEGATE_LOOKUP_TIMEOUT_MS = 8000
+DELEGATE_ABSENT_AFTER_RESPONSE_MS = 3000
 
 # 전화/이메일/설정이유 기본값은 서식 3행(010-0000-0000 / dd@naver.com / 신고위임)을 그대로 사용
 
@@ -548,9 +552,12 @@ class WetaxBot:
                 return False
             self.page.wait_for_timeout(250)
 
-    def _open_delegate_popup(self, name: str, rrn: str, timeout_ms: int):
+    def _open_delegate_popup(self, name: str, rrn: str, timeout_ms: int,
+                             absent_after_response_ms: int | None = None):
         """발급신청 화면에서 위임자 목록 팝업을 열고 이름+주민번호로 검색한다.
-        (frame_locator, 일치하는 행 locator 또는 None)을 돌려준다. 읽기만 하고 아무것도 바꾸지 않는다."""
+        (frame_locator, 일치하는 행 locator 또는 None)을 돌려준다. 읽기만 하고 아무것도 바꾸지 않는다.
+        행은 timeout_ms 동안 기다린다. absent_after_response_ms를 주면(등록 전 확인) 검색 응답을 본 뒤
+        그 시간 안에 행이 없을 때 "없음"으로 본다. 발급 전 선택은 주지 않는다(응답을 봤어도 끝까지 기다린다)."""
         page = self.page
         page.goto(WETAX_CERT_APPLY, wait_until="domcontentloaded")
         page.wait_for_timeout(800)
@@ -565,25 +572,28 @@ class WetaxBot:
         d1, d2 = rrn.split("-")
         fr.locator("#condDlgpNoEnc1").fill(d1)
         fr.locator("#condDlgpNoEnc2").fill(d2)
-        # 검색 요청(본문이나 주소에 이름이 들어간 요청)의 응답을 보면, 목록이 그려질 때까지만
-        # 짧게 더 기다린다. 응답을 못 보면 예전처럼 timeout_ms 동안 행을 기다린다.
+        # 검색 요청(본문이나 주소에 이름이 들어간 요청)의 응답을 기다린다. 응답을 봤고 짧은 "없음"
+        # 판정 시간이 주어졌으면 그 시간만, 그 밖에는 timeout_ms 동안 행이 그려지기를 기다린다.
         pattern = re.compile("|".join(re.escape(s) for s in (name, quote(name))))
         answered = self._click_awaiting_response(
             lambda: fr.locator("#btnDlgpSearch").click(), pattern,
             min(timeout_ms, 5000)) is not None
-        row = self._wait_delegate_row(fr, name, d1, timeout_ms, answered)
+        wait_ms = timeout_ms
+        if answered and absent_after_response_ms is not None:
+            wait_ms = min(timeout_ms, absent_after_response_ms)
+        row = self._wait_delegate_row(fr, name, d1, wait_ms)
         return fr, row
 
-    def _wait_delegate_row(self, fr, name, d1, timeout_ms, answered):
+    def _wait_delegate_row(self, fr, name, d1, timeout_ms):
         """검색 전부터 DOM에 남아 있는 빈 템플릿 radio가 아니라, 이름 셀이 정확히 일치하고
-        주민번호 앞자리가 있는 결과 행이 실제로 그려질 때까지 기다린다. 정확히 일치하는 셀이
-        없으면 이름이 포함된 행(예전 방식)으로 대신한다. 검색 응답을 본 뒤 3초 안에 행이 없으면
+        주민번호 앞자리가 있는 결과 행이 실제로 그려질 때까지 timeout_ms 동안 기다린다. 정확히
+        일치하는 셀이 없으면 이름이 포함된 행(예전 방식)으로 대신한다. 시간 안에 행이 없으면
         목록에 없는 것으로 보고 None을 돌려준다."""
         # :text-is 는 공백을 정리한 뒤 셀 글자 전체가 이름과 같을 때만 맞는다(부분 일치 아님).
         exact = fr.locator("tr:has(td:text-is(%s))" % json.dumps(name, ensure_ascii=False)
                            ).filter(has_text=d1)
         loose = fr.locator("tr").filter(has_text=name).filter(has_text=d1)
-        deadline = time.monotonic() + (3 if answered else timeout_ms / 1000)
+        deadline = time.monotonic() + timeout_ms / 1000
         while True:
             self.check_stop()
             if exact.first.is_visible():
@@ -602,7 +612,8 @@ class WetaxBot:
         """위임자 목록(발급신청 화면의 납세자 조회 팝업)에서 이름+주민번호로 검색해 행이 있으면
         True. 읽기만 하므로 등록·제출이 생기지 않는다. 못 찾으면 False(등록 절차로 진행)."""
         self.log("위임 등록 여부 확인 (위임자 목록 검색)")
-        _, row = self._open_delegate_popup(name, rrn, DELEGATE_LOOKUP_TIMEOUT_MS)
+        _, row = self._open_delegate_popup(name, rrn, DELEGATE_LOOKUP_TIMEOUT_MS,
+                                           DELEGATE_ABSENT_AFTER_RESPONSE_MS)
         return row is not None
 
     def open_target_search(self, name: str, rrn: str, wait_captcha):
@@ -1781,10 +1792,12 @@ class App(tk.Tk):
                     results[i] = ("완료", "위임자 등록")
                     continue
                 self.log(f"[{i + 1}/{len(people)}] {person.name} 발급 시작")
+                # 세션이 끊겼으면 여기서 다시 로그인한다(안 하면 뒤 사람 전원이 실패한다).
+                # 다시 로그인하지 못하는 것은 이 사람만의 문제가 아니므로 아래 사람별 "실패"로 적지 않고
+                # 일괄 처리 전체를 멈춘다(이 사람부터 "미처리"로 남고 명단 파일은 보존된다).
+                bot.ensure_logged_in()
                 pdfs = []
                 try:
-                    # 세션이 끊겼으면 여기서 다시 로그인한다(안 하면 뒤 사람 전원이 실패한다).
-                    bot.ensure_logged_in()
                     items = bot.query_tax_items(person.name, person.rrn, person.years, self._ask_captcha)
                     if not items:
                         results[i] = ("발급 없음", "조회된 과세내역 없음")

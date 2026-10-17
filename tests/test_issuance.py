@@ -816,9 +816,10 @@ class WetaxFlowTests(unittest.TestCase):
     ROW = ("<tr><td><input type=radio name=rdo_tbl_listDlgpUser id={id} style=display:none>"
            "<label for={id}>선택</label></td><td>{name}</td><td>{rrn}-*******</td></tr>")
 
-    def delegate_page(self, rows, popup_delay_ms=0):
+    def delegate_page(self, rows, popup_delay_ms=0, rows_delay_ms=0):
         """위임자 목록 팝업(iframe)과 발급대상 조회 팝업을 흉내 낸다. 목록 검색 버튼은 이름이 든
-        fetch 요청의 응답이 온 뒤에 rows(HTML)를 표에 붙인다 - 실제 위택스처럼 응답 뒤에 그려진다."""
+        fetch 요청의 응답이 온 뒤(rows_delay_ms 뒤)에 rows(HTML)를 표에 붙인다 - 실제 위택스처럼
+        응답 뒤에 그려진다."""
         rows_js = json.dumps(rows).replace('"', '&quot;')
         frame = (
             "<input id='condDlgpNm'><input id='condDlgpNoEnc1'><input id='condDlgpNoEnc2'>"
@@ -826,8 +827,9 @@ class WetaxFlowTests(unittest.TestCase):
             "<tr style='display:none'><td><input type='radio' name='rdo_tbl_listDlgpUser' id='tpl'></td></tr>"
             "</tbody></table>"
             "<button id='btnDlgpSearch' onclick=\"fetch('/dlgp?nm=' + encodeURIComponent("
-            "document.getElementById('condDlgpNm').value)).then(() => "
-            "document.getElementById('rows').insertAdjacentHTML('beforeend', " + rows_js + "))\">조회</button>"
+            "document.getElementById('condDlgpNm').value)).then(() => setTimeout(() => "
+            "document.getElementById('rows').insertAdjacentHTML('beforeend', " + rows_js + "), "
+            + str(rows_delay_ms) + "))\">조회</button>"
             "<button id='btnDlgpSelect' onclick=\"parent.window.chosen = document.querySelector('input:checked').id;"
             "parent.document.querySelector('iframe').style.display='none'\">선택</button>"
         )
@@ -879,6 +881,16 @@ class WetaxFlowTests(unittest.TestCase):
         solve.assert_not_called()
         wait_captcha.assert_not_called()
         self.assertEqual(self.page.input_value('#ctpv'), '99999')
+
+    def test_selection_waits_for_rows_drawn_long_after_the_response(self):
+        del self.page.wait_for_timeout
+        # 응답은 바로 오지만 행은 한참 뒤 그려진다. 등록 전 확인의 짧은 "없음" 판정 시간을 0.5초로
+        # 줄여도, 발급 전 선택은 그 시간에 매이지 않고 15초 한도까지 기다려 행을 고른다.
+        self.serve(self.delegate_page(self.ROW.format(id='r1', name='테스트', rrn='000000'),
+                                      rows_delay_ms=1500))
+        with patch.object(APP, 'DELEGATE_ABSENT_AFTER_RESPONSE_MS', 500):
+            self.bot.open_target_search('테스트', '000000-0000000', Mock())
+        self.assertEqual(self.page.evaluate('window.chosen'), 'r1')
 
     def test_missing_or_unreflected_select_all_stops(self):
         self.serve('<select id="ctpv"><option value="99999">전국</option></select>')
@@ -941,6 +953,14 @@ class WetaxFlowTests(unittest.TestCase):
         self.serve(self.search_page({'2025': [['t1', '재산세']]}, rerender=False, initial='2025'))
         self.page.goto('https://test.invalid/apply')
         self.assertEqual(self.search_keys(2025), ['txpm:t1'])
+        self.assertEqual(self.search_keys(2025), ['txpm:t1'])
+
+    def test_same_rows_redrawn_for_another_year_are_accepted(self):
+        # 두 연도에 같은 납세번호가 나올 수 있다(collect_tax_items가 한 번만 둔다). 표가 새로
+        # 그려졌으면 행이 같아도 "갱신되지 않음"이 아니다.
+        self.serve(self.search_page({'2024': [['t1', '재산세']], '2025': [['t1', '재산세']]}, initial='2024'))
+        self.page.goto('https://test.invalid/apply')
+        self.assertEqual(self.search_keys(2024), ['txpm:t1'])
         self.assertEqual(self.search_keys(2025), ['txpm:t1'])
 
     def test_empty_result_after_response_is_zero_rows(self):
@@ -1244,6 +1264,24 @@ class BatchWorkerTests(unittest.TestCase):
             source.write_bytes(b'x')
             self.run_batch(source)
         self.assertEqual(self.bot.ensure_logged_in.call_count, 3)
+
+    def test_failed_relogin_stops_the_batch_instead_of_failing_each_person(self):
+        # 다시 로그인하지 못하면 사람마다 로그인 대기를 반복하지 않고 전체를 멈춘다. 남은 사람은 미처리.
+        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: pdfs.append(Path('x.pdf'))
+        self.bot.ensure_logged_in.side_effect = [None, RuntimeError('로그인 완료를 확인하지 못했습니다.')]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+            self.assertTrue(source.exists())
+        self.assertEqual(self.bot.ensure_logged_in.call_count, 2)      # 세 번째 사람은 시도조차 안 한다
+        self.assertEqual(self.bot.query_tax_items.call_count, 1)
+        info.assert_not_called()
+        message = warn.call_args.args[1]
+        self.assertIn('일괄 처리를 중단했습니다: 로그인 완료를 확인하지 못했습니다.', message)
+        self.assertIn('2행 가: 완료', message)
+        self.assertIn('3행 나: 미처리', message)
+        self.assertIn('4행 다: 미처리', message)
 
 
 class RegistrationPrecheckTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 # 현재 상태
 
-기준일 2026-10-17. `py -3.12 -m pytest -q` 결과: 테스트 134개 통과, 하위 테스트 3개 통과, 실패·건너뜀 없음(이 PC에 PaddleOCR·ddddocr·Python 3.12/3.14 모두 설치).
+기준일 2026-10-17. `py -3.12 -m pytest -q` 결과: 테스트 137개 통과, 하위 테스트 3개 통과, 실패·건너뜀 없음(이 PC에 PaddleOCR·ddddocr·Python 3.12/3.14 모두 설치).
 
 ## 완료
 
@@ -11,7 +11,7 @@
 | 위임자 등록 서식 생성(A3·B3만 변경, 나머지 원본 그대로, XML 이스케이프) | 구현·테스트 통과 | `DelegateExcelTests` |
 | 위임자 등록(업로드·검증·동의·등록) | 구현·테스트 통과(성공 흐름만, 로컬 HTML) | `WetaxFlowTests`. 검증 실패 경로와 등록 뒤 성공 여부 확인은 없음 |
 | 임시 위임자 엑셀 삭제(성공·오류·중지 모두), 삭제 실패 경고 | 구현·테스트 통과 | `tests/test_issuance.py` |
-| 위임자 선택·발급대상 조회 팝업 열기 | 구현·테스트 통과(로컬 HTML, CAPTCHA 없는 경우) | `WetaxFlowTests`: 템플릿 행·다른 사람 행 대신 맞는 행 선택, 전국 선택 |
+| 위임자 선택·발급대상 조회 팝업 열기 | 구현·테스트 통과(로컬 HTML, CAPTCHA 없는 경우) | `WetaxFlowTests`: 템플릿 행·다른 사람 행 대신 맞는 행 선택, 전국 선택, 응답 뒤 늦게 그려진 행도 15초까지 기다려 선택(`test_selection_waits_for_rows_drawn_long_after_the_response`) |
 | 조회 3회 재시도(등록·발급은 반복 안 함, 0건·중지·브라우저 닫힘은 재시도 안 함) | 구현·테스트 통과 | `SearchRetryTests` |
 | 연도별 조회·항목 수집, 납세번호 기반 식별 | 구현·테스트 통과 | `test_identical_tax_labels_have_distinct_tax_ids` |
 | 발급 항목 선택 표(전부 미선택 시작, 체크한 항목만 반환) | 구현·테스트 통과 | `SelectionGuiTests` |
@@ -28,8 +28,8 @@
 | 명단 엑셀 일괄 처리(전 행 검사, 전원 일괄 등록 + 실패 시 한 명씩, 사람별 전체 발급, 실패해도 계속, 결과 요약, 전원 성공 시 명단 삭제) | 구현·테스트 통과(모의 객체·로컬 파일) | `BatchListTests`, `MultiRowDelegateExcelTests`, `BatchWorkerTests`. 실제 위택스에서 여러 행 서식 업로드는 미확인 |
 | 명단 양식 받기(빈 양식 저장·열기) | 구현·테스트 통과 | `BatchTemplateTests` |
 | 등록 전 위임자 목록 확인(이미 등록된 고객은 등록 건너뜀, 일괄은 미등록자만 서식에 넣음, 확인 실패 시 예전처럼 등록) | 구현·테스트 통과(모의 객체·로컬 HTML) | `RegistrationPrecheckTests`, `test_is_delegate_registered_only_reads_the_list`, `test_registered_people_are_excluded_from_bulk_form_but_still_issued` |
-| 과세내역 검색 완료 판정(응답·표 안정 확인, HTTP 오류·직전 연도 표 그대로면 멈춤, 응답 못 보면 고정 대기) | 구현·테스트 통과(로컬 HTML) | `test_search_waits_for_slow_response_instead_of_reading_an_empty_table`, `test_table_left_unchanged_for_another_year_stops`, `test_no_request_falls_back_to_fixed_wait` |
-| 일괄 처리 사람별 발급 전 로그인 확인, 연도 간 중복 납세번호 1건만 유지, 세목 전체 선택 확인 | 구현·테스트 통과 | `SessionAndCollectionTests`, `test_login_is_checked_before_each_person`, `test_missing_or_unreflected_select_all_stops` |
+| 과세내역 검색 완료 판정(응답·표 안정 확인, HTTP 오류·직전 연도 표 그대로면 멈춤, 응답 못 보면 고정 대기) | 구현·테스트 통과(로컬 HTML) | `test_search_waits_for_slow_response_instead_of_reading_an_empty_table`, `test_table_left_unchanged_for_another_year_stops`, `test_no_request_falls_back_to_fixed_wait`, `test_same_rows_redrawn_for_another_year_are_accepted`(같은 행이 새로 그려지면 통과) |
+| 일괄 처리 사람별 발급 전 로그인 확인(재로그인 실패면 일괄 중단), 연도 간 중복 납세번호 1건만 유지, 세목 전체 선택 확인 | 구현·테스트 통과 | `SessionAndCollectionTests`, `test_login_is_checked_before_each_person`, `test_failed_relogin_stops_the_batch_instead_of_failing_each_person`, `test_missing_or_unreflected_select_all_stops` |
 | 네이티브 충돌 방지(win32ui 메인 스레드 선적재) + 충돌 기록(`logs/crash.log`) | 구현·테스트 통과. 원래 충돌은 재현되지 않아 재발 여부는 실제 실행으로만 확인 가능 | `NativeModulePreloadTests`, `SelectionGuiTests` |
 
 실제 위택스를 상대로 한 끝-끝 자동 검증은 없다(테스트는 오프라인 규칙).

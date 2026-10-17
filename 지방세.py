@@ -50,6 +50,11 @@ OUT_DIR = BASE_DIR / "output"
 CONFIG_PATH = BASE_DIR / "config.json"
 USER_DATA_DIR = BASE_DIR / ".browser_profile"
 
+# 프로그램 버전. 동작이 바뀌는 변경을 main에 합칠 때 올리고(v1.0 → v1.1, 흐름이 크게 바뀌면 v2.0)
+# 같은 이름으로 git 태그를 단다. 창 제목과 실행 로그 첫 줄에 나와, 로그만 봐도 어느 버전인지 알 수 있다.
+# 파일 이름에는 붙이지 않는다(테스트 로더·문서·바로가기가 지방세.py를 가리킨다).
+APP_VERSION = "v1.0"
+
 WETAX_MAIN = "https://www.wetax.go.kr/main.do"
 WETAX_LOGIN = "https://www.wetax.go.kr/login.do"
 WETAX_DELEGATE = "https://www.wetax.go.kr/etq/taf/tai/i0201/I020102M01.do"
@@ -1172,7 +1177,7 @@ class App(tk.Tk):
             pass
         super().__init__()
         preload_native_modules()
-        self.title("위택스 위임자 등록 자동화")
+        self.title(f"위택스 위임자 등록 자동화 {APP_VERSION}")
         # Tk 글꼴은 DPI를 반영한 pixel 단위로 지정한다.
         # Windows IME 조합 글꼴은 별도이므로 이름 칸에 포커스가 올 때 동기화한다.
         font_pixels = max(1, round(self.winfo_fpixels("1i") * 10 / 72))
@@ -1427,6 +1432,7 @@ class App(tk.Tk):
             return 1
 
     def _start_job(self, fn, args):
+        self.log(f"프로그램 버전 {APP_VERSION}")      # 문제 보고 때 어느 버전인지 알 수 있게 매 실행 첫 줄에 남긴다
         self.stop_event.clear()
         self.run_btn.configure(state="disabled")
         self.batch_btn.configure(state="disabled")

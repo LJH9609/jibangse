@@ -1338,6 +1338,17 @@ class SessionAndCollectionTests(unittest.TestCase):
         self.assertEqual([(i['key'], i['year']) for i in items], [('A', 2024), ('B', 2024), ('C', 2025)])
 
 
+class VersionTests(unittest.TestCase):
+    """버전은 APP_VERSION 하나로 관리하고, 창 제목과 매 실행의 첫 로그 줄에 나온다."""
+
+    def test_version_is_shown_in_title_and_logged_at_job_start(self):
+        self.assertRegex(APP.APP_VERSION, r'^v\d+\.\d+$')
+        self.assertIn(APP.APP_VERSION, shared_app().title())
+        app = Mock()                                   # 작업 큐·스레드는 건드리지 않고 로그만 본다
+        APP.App._start_job(app, lambda: None, ())
+        self.assertIn(APP.APP_VERSION, app.log.call_args_list[0].args[0])
+
+
 class NativeModulePreloadTests(unittest.TestCase):
     def test_app_preloads_win32ui_on_main_thread(self):
         # 브라우저 스레드에서 win32ui 를 처음 import 하면 Python 전체가 죽을 수 있다.

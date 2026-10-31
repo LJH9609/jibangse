@@ -1,0 +1,66 @@
+# 오프라인 pytest 자동 실행.
+# 기준: CLAUDE.md·docs/standards.md "개발·테스트·실행은 Python 3.12", 테스트는 `py -3.12 -m pytest -q`.
+# 의존성 목록 파일이 없으므로 지방세.py 머리 주석의 설치 명령을 따른다.
+#   - playwright: 브라우저 테스트(로컬 HTML, tests/test_captcha_browser.py 등)
+#   - openpyxl: 명단 엑셀 읽기·양식 생성 테스트
+#   - pillow·numpy·ddddocr: CAPTCHA 전처리와 실제 캡처 인식 테스트(로컬 OCR)
+#   - pywin32·pywinauto·paddleocr·paddlepaddle은 넣지 않는다(Windows 전용이거나 무거움, 없으면 건너뜀)
+# 위택스·2CAPTCHA에 접속하지 않으며 secrets(TWOCAPTCHA_API_KEY 등)를 쓰지 않는다.
+#
+# 리눅스에서 이미 건너뛰는 테스트(테스트 안의 skip 조건):
+#   - tests/test_ime.py                                     : Windows IME API(sys.platform == 'win32')
+#   - test_issuance.py 의 DPAPI 저장 테스트                  : Windows DPAPI(win32crypt)
+#   - test_python_launcher.py::test_script_started_with_other_python_ends_up_on_312
+#                                                           : Windows `py` 런처로 3.13/3.14를 찾음
+#
+# 워크플로에서 제외하는 테스트(--deselect, 테스트 내용은 바꾸지 않음):
+#   - OutputFolderTests::test_button_creates_and_opens_output_folder
+#   - OutputFolderTests::test_open_failure_is_reported
+#   - BatchTemplateTests::test_save_template_button_writes_and_opens
+#       → os.startfile(Windows 전용 함수)을 patch 하므로 리눅스에는 그 속성이 없어 실패
+#   - NativeModulePreloadTests::test_app_preloads_win32ui_on_main_thread
+#       → pywin32의 win32ui(Windows 전용 MFC 모듈)가 실제로 불려야 통과
+#   - SelectionGuiTests::test_gui_returns_only_checked_item
+#   - SelectAllGuiTests::test_select_all_checks_only_that_year
+#       → 테스트 도우미 start_tcl_thread 가 ctypes.windll.kernel32(OpenThread 등)를 씀
+#
+# Tk 화면 테스트가 있어 Xvfb 가상 화면에서 실행한다.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 시스템 패키지(Xvfb)
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      - name: 파이썬 패키지 설치
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest playwright openpyxl pillow numpy ddddocr
+          python -m playwright install --with-deps chromium
+
+      - name: pytest
+        run: >-
+          xvfb-run -a python -m pytest -q -rs
+          --deselect tests/test_issuance.py::OutputFolderTests::test_button_creates_and_opens_output_folder
+          --deselect tests/test_issuance.py::OutputFolderTests::test_open_failure_is_reported
+          --deselect tests/test_issuance.py::BatchTemplateTests::test_save_template_button_writes_and_opens
+          --deselect tests/test_issuance.py::NativeModulePreloadTests::test_app_preloads_win32ui_on_main_thread
+          --deselect tests/test_issuance.py::SelectionGuiTests::test_gui_returns_only_checked_item
+          --deselect tests/test_issuance.py::SelectAllGuiTests::test_select_all_checks_only_that_year

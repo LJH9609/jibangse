@@ -1049,6 +1049,143 @@ class BatchListTests(unittest.TestCase):
         self.assertEqual(people[0].years, [2024, 2025])
 
 
+class BatchListBoundaryTests(unittest.TestCase):
+    """명단 검사의 경계값: 연도 차이 10/11, 인원 500/501, 주민번호 12/13/14자리, 연도 3/4/5자리.
+    기대값은 wetax/batch.py 상수(MAX_YEAR_SPAN, MAX_PEOPLE)와 docs/business-rules.md 예시 기준."""
+
+    def parse(self, rows):
+        return APP_BATCH.parse_rows(list(enumerate(rows, start=1)))
+
+    def errors_of(self, rows):
+        with self.assertRaises(APP_BATCH.BatchListError) as ctx:
+            self.parse(rows)
+        return ctx.exception.errors
+
+    def test_year_span_of_exactly_ten_is_allowed(self):
+        # 문서 예시: 2015~2025(11개 연도)는 허용
+        people = self.parse([('테스트', '000000-0000000', 2015, 2025)])
+        self.assertEqual(people[0].years, list(range(2015, 2026)))
+        self.assertEqual(len(people[0].years), APP_BATCH.MAX_YEAR_SPAN + 1)
+
+    def test_year_span_of_eleven_is_rejected(self):
+        # 문서 예시: 2014~2025는 거부
+        errors = self.errors_of([('테스트', '000000-0000000', 2014, 2025)])
+        self.assertEqual(len(errors), 1)
+        self.assertIn('1행', errors[0])
+        self.assertIn(f'최대 {APP_BATCH.MAX_YEAR_SPAN}년', errors[0])
+
+    def test_reversed_years_use_the_same_span_limit(self):
+        people = self.parse([('테스트', '000000-0000000', 2025, 2015)])
+        self.assertEqual(people[0].years, list(range(2015, 2026)))
+        with self.assertRaises(APP_BATCH.BatchListError):
+            self.parse([('테스트', '000000-0000000', 2025, 2014)])
+
+    def test_same_start_and_end_year_is_one_year(self):
+        people = self.parse([('테스트', '000000-0000000', 2025, 2025)])
+        self.assertEqual(people[0].years, [2025])
+
+    def test_exactly_max_people_is_allowed(self):
+        rows = [(f'P{i}', str(i).zfill(13), 2025, 2025) for i in range(APP_BATCH.MAX_PEOPLE)]
+        self.assertEqual(len(self.parse(rows)), 500)
+
+    def test_one_over_max_people_is_rejected_with_count(self):
+        rows = [(f'P{i}', str(i).zfill(13), 2025, 2025) for i in range(APP_BATCH.MAX_PEOPLE + 1)]
+        errors = self.errors_of(rows)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('현재 501명', errors[0])
+
+    def test_rrn_text_must_have_exactly_13_digits(self):
+        self.assertEqual(self.parse([('t', '000000-000000a1', 2025, 2025)])[0].rrn, '000000-0000001')
+        for bad in ('000000-000000', '000000-00000000'):          # 12자리, 14자리
+            with self.subTest(rrn=bad):
+                errors = self.errors_of([('t', bad, 2025, 2025)])
+                self.assertIn('13자리', errors[0])
+                self.assertNotIn(bad, errors[0])                 # 오류 문구에 주민번호를 넣지 않는다
+
+    def test_numeric_rrn_cell_digit_boundaries(self):
+        # 숫자 셀: 13자리 이하는 앞을 0으로 채워 되살리고, 14자리는 거부한다.
+        self.assertEqual(self.parse([('t', 1, 2025, 2025)])[0].rrn, '000000-0000001')
+        self.assertEqual(self.parse([('t', 9999999999999, 2025, 2025)])[0].rrn, '999999-9999999')
+        self.assertEqual(self.parse([('t', 1234567890123.0, 2025, 2025)])[0].rrn, '123456-7890123')
+        self.assertIn('13자리', self.errors_of([('t', 10000000000000, 2025, 2025)])[0])
+
+    def test_year_must_be_exactly_four_digits(self):
+        header = ('이름', '주민등록번호', '시작연도', '끝연도')
+        for bad in (999, '202', 20250, '20250', '2025.5', 2025.5):
+            with self.subTest(year=bad):
+                errors = self.errors_of([header, ('t', '000000-0000000', bad, 2025)])
+                self.assertIn('2행', errors[0])
+                self.assertIn('4자리', errors[0])
+                errors = self.errors_of([header, ('t', '000000-0000000', 2025, bad)])
+                self.assertIn('4자리', errors[0])
+        # 숫자 셀로 읽힌 2025.0 은 2025로 받는다.
+        self.assertEqual(self.parse([('t', '000000-0000000', 2025.0, '2025')])[0].years, [2025])
+
+    def test_first_row_with_four_digit_year_is_data_not_header(self):
+        people = self.parse([('첫째', '000000-0000000', '2025', '2025')])
+        self.assertEqual([(p.row, p.name) for p in people], [(1, '첫째')])
+
+    def test_first_row_with_bad_start_year_is_taken_as_header(self):
+        # 현재 규칙(docs/business-rules.md): 첫 행의 C열이 4자리 연도가 아니면 머리글로 보고 건너뛴다.
+        # 머리글 없는 명단의 첫 사람이 연도 오타면 오류 없이 빠진다 — docs/tracking/findings.md 참고.
+        people = self.parse([
+            ('첫째', '000000-0000000', 202, 2025),
+            ('둘째', '000000-0000001', 2025, 2025),
+        ])
+        self.assertEqual([p.row for p in people], [2])
+
+    def test_header_like_row_after_the_first_is_an_error(self):
+        errors = self.errors_of([
+            ('첫째', '000000-0000000', 2025, 2025),
+            ('이름', '주민등록번호', '시작연도', '끝연도'),
+        ])
+        self.assertEqual([e.split('행')[0] for e in errors], ['2'])
+
+
+class RunInputBoundaryTests(unittest.TestCase):
+    """[실행] 화면 입력 검사의 경계값. 창을 띄우지 않고 on_run만 부른다."""
+
+    def run_with(self, y1, y2, rrn1='000000', rrn2='0000000'):
+        app = Mock()
+        app.name_var.get.return_value = '테스트'
+        app.rrn1_var.get.return_value = rrn1
+        app.rrn2_var.get.return_value = rrn2
+        app.pw_var.get.return_value = 'pw'
+        app.year1_var.get.return_value = str(y1)
+        app.year2_var.get.return_value = str(y2)
+        app.cfg = {}
+        with patch.object(APP.messagebox, 'showwarning') as warn:
+            APP.App.on_run(app)
+        return app, warn
+
+    def test_year_span_of_exactly_ten_starts_the_job(self):
+        app, warn = self.run_with(2015, 2025)
+        warn.assert_not_called()
+        app._start_job.assert_called_once()
+        self.assertEqual(app.years, list(range(2015, 2026)))
+        self.assertEqual((app.cfg['year1'], app.cfg['year2']), (2015, 2025))
+
+    def test_year_span_of_eleven_is_rejected(self):
+        app, warn = self.run_with(2014, 2025)
+        warn.assert_called_once()
+        app._start_job.assert_not_called()
+
+    def test_reversed_years_are_swapped_before_the_span_check(self):
+        app, warn = self.run_with(2025, 2015)
+        warn.assert_not_called()
+        self.assertEqual((app.cfg['year1'], app.cfg['year2']), (2015, 2025))
+        app, warn = self.run_with(2025, 2014)
+        app._start_job.assert_not_called()
+
+    def test_rrn_digit_count_boundaries(self):
+        for rrn2, ok in (('000000', False), ('0000000', True), ('00000000', False)):  # 12/13/14자리
+            with self.subTest(digits=6 + len(rrn2)):
+                app, warn = self.run_with(2025, 2025, rrn2=rrn2)
+                self.assertEqual(app._start_job.called, ok)
+                if not ok:
+                    self.assertIn('13자리', warn.call_args.args[1])
+
+
 class BatchTemplateTests(unittest.TestCase):
     def test_template_has_headers_text_rrn_column_and_reads_back(self):
         from openpyxl import load_workbook

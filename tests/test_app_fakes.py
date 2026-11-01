@@ -10,6 +10,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -226,9 +227,12 @@ class CertDialogTests(unittest.TestCase):
         _items, kids = cert_window(1)
         stop = threading.Event()
         stop.set()
+        started = time.monotonic()
         ok, _logs = self.run_dialog(FakeWin32Gui(), kids, timeout=30,
                                     stop_event=stop)
         self.assertFalse(ok)
+        # 중지를 확인하고 바로 빠져나와야 한다(30초 창 대기를 쓰지 않음).
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_missing_packages(self):
         bot, logs = make_bot()

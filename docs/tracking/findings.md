@@ -28,3 +28,10 @@
 - 영향: 잘못된 연도로 검색해 0건("조회된 과세내역이 없습니다")으로 끝난다. 발급 사고는 아니다.
 - 지금 못 고친 이유: 입력 규칙 변경이라 문서와 함께 정해야 한다. 이번 작업(경계값 테스트 추가) 범위에서는 고치지 않았다.
 - 해결 방향: `on_run`에도 4자리 검사를 넣고 `docs/business-rules.md` "입력 규칙"에 명시.
+
+## 2CAPTCHA 응답 형식 가정이 기존 테스트와 다르다
+
+- 증상: `TwoCaptchaMethod.solve`는 업로드 응답이 `status == 0`일 때 성공으로 보고 문제 ID를 `captcha` 키에서 읽는다. 다른 status는 실패로 보고 다시 올린다. 그런데 기존 `tests/test_captcha.py`의 `StopDuringSolveTests`는 업로드 응답을 `{"status": 1, "request": "ID1"}`(구 in.php 방식)로 흉내 낸다. 코드 기준으로 이 응답은 업로드 실패라 조회가 시작되지 않는다. 그래서 그 테스트의 "중지 뒤 조회하지 않음" 확인은 중지와 관계없이 통과한다. `docs/architecture.md` 외부 의존 표의 주소도 `http://2captcha.com`으로 적혀 있는데, 코드는 `https://`만 쓴다(`wetax/AGENTS.md` 규칙과 같음).
+- 영향: 실제 2CAPTCHA가 in.php 방식으로 응답하면 2CAPTCHA는 항상 실패하고 로컬 OCR이나 사람 입력으로 넘어간다. 발급 안전 문제는 아니다.
+- 지금 못 고친 이유: 오프라인 규칙상 실제 2CAPTCHA 응답을 확인할 수 없다. 2026-11-01 커버리지 보강(`tests/test_captcha_methods.py`)은 코드의 현재 가정을 그대로 고정했다. in.php 방식 응답이 실패로 처리되는 동작도 `test_legacy_in_php_style_upload_is_treated_as_failure`로 남겼다.
+- 해결 방향: 2CAPTCHA 키가 있는 PC에서 `/api/upload`의 실제 응답을 한 번 기록해 형식을 확정한다. 그 결과에 맞춰 코드나 기존 테스트 응답 중 하나를 고치고, 문서 주소도 정정한다.

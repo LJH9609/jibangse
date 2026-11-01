@@ -21,12 +21,20 @@ from wetax import captcha  # noqa: E402
 
 # numpy·PIL은 가짜 모듈을 넣는 patch.dict(sys.modules) 밖에서 미리 불러 둔다.
 # 안에서 처음 불러오면 정리 때 sys.modules에서 빠지고, numpy는 같은 프로세스에서
-# 다시 불러올 수 없어 이후 시험이 실패한다.
-import numpy  # noqa: E402,F401
-from PIL import Image  # noqa: E402,F401
+# 다시 불러올 수 없어 이후 시험이 실패한다. 둘 다 선택 설치라(docs/operations.md)
+# 없으면 OCR 시험만 건너뛰고, 2CAPTCHA·풀이기 시험은 그대로 돈다.
+try:
+    import numpy  # noqa: E402,F401
+    from PIL import Image  # noqa: E402,F401
+    HAS_IMAGE_LIBS = True
+except ImportError:
+    HAS_IMAGE_LIBS = False
 
 
 def png_bytes():
+    if not HAS_IMAGE_LIBS:
+        # 2CAPTCHA는 이미지 전처리 실패 시 원본 bytes를 그대로 보낸다.
+        return b'\x89PNG synthetic'
     from PIL import Image
     buf = BytesIO()
     Image.new('RGB', (40, 12), 'white').save(buf, 'PNG')
@@ -222,6 +230,7 @@ def fake_paddle(rec_texts=None, rec_fails_with_model=True, pipeline=None,
     return module, calls
 
 
+@unittest.skipUnless(HAS_IMAGE_LIBS, 'numpy·pillow 미설치(선택 설치)')
 class LocalOcrTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

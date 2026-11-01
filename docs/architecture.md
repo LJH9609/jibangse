@@ -59,7 +59,7 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 |---|---|---|
 | 위택스 화면 | 고정 URL 5개 + 요소 id(`#anmQlfcCd`, `#btnVerifyDlgp`, `#ctpv`, `#tblListIssuDtcnInq` 등) + jQuery 행 데이터(`txpmNo`, `cvlcptId`) | 요소 id·행 데이터 이름 변경 시 해당 단계가 오류로 멈춤 |
 | 공동인증서 창 | 창 제목 "전자 서명 작성", ListBox/Edit/"확인" 버튼 구조 | 구조가 다르면 자동 입력 실패 → 사람이 직접 로그인 |
-| 2CAPTCHA | `http://2captcha.com/api/upload`, `/api/res` | 키 없으면 건너뜀 |
+| 2CAPTCHA | `https://2captcha.com/api/upload`, `/api/res` | 키 없으면 건너뜀 |
 | PaddleOCR / ddddocr | 로컬 모델 | 미설치면 건너뜀 |
 
 ## 디스크 위치 (모두 프로그램 폴더 기준)

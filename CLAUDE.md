@@ -51,6 +51,18 @@
 - 스레드·중지·브라우저 재사용을 고치기 전: `docs/architecture.md` "스레드 경계", 결정 `0004`.
 - 테스트가 GUI를 띄우며 끝나면: 3.12가 아닌 Python으로 돌린 것이다(`docs/operations.md` "테스트").
 
+## AI 세션에서 조회·발급할 때
+
+대화 중에 AI가 고객 과세증명서를 받을 때는 GUI를 띄우지 않고, 임시 스크립트에서 `지방세.py`의 `WetaxBot`을 `App._worker`와 같은 순서로 부른다. `docs/contracts.md`의 "API가 없다"는 다른 프로그램이 쓰는 공개 API가 없다는 뜻이고 이 방식을 막는 말이 아니다.
+
+1. `py -3.12`로 실행한다. 저장소 폴더를 `sys.path`에 넣고 `importlib.util.spec_from_file_location`으로 `지방세.py`를 불러온다(파일 이름이 한글이라 `import`문으로는 못 부른다).
+2. 인증서 비밀번호는 `load_config()`의 `cert_password`를 `_unprotect()`로 푼다(없으면 GUI에서 한 번 저장해야 한다). 순번은 `cert_index`. `config.json`은 바꾸지 않는다.
+3. `warm_up_solver`를 데몬 스레드로 먼저 돌리고 `bot = WetaxBot(log, pw, cert_index, threading.Event())` → `bot.start()` → `bot.login()`.
+4. `bot.is_delegate_registered(이름, 주민번호)`가 아니면 `make_delegate_excel()` → `bot.register_delegate()`, 끝나면 `finally`에서 임시 엑셀을 지운다.
+5. `bot.query_tax_items(이름, 주민번호, 연도 목록, 대기함수)`로 조회하고 `세목명`으로 지정 항목만 고른다. 대기함수는 방지문자 자동 풀이가 실패했을 때 불리므로, 사용자에게 열린 브라우저에서 입력해 달라고 알린다(최대 5분 기다린다).
+6. `bot.issue_selected(고른 항목)` 뒤 `bot.print_certificate(이름)`. `SelectionNotRetained`가 나면 연도마다 `reopen_target_search()` → `issue_selected()` → `print_certificate(이름, "YYYY년")`. 등록·발급은 재시도하지 않는다. 끝나면 `bot.close()`.
+7. 주민번호는 `normalize_rrn()`으로 맞춰 실행 인자로만 넘기고, 화면 출력(로그 콜백 포함)·파일에 남기지 않는다. 인증서 비밀번호도 출력하지 않는다.
+
 ## 문제가 생기면
 
 바로 사용자에게 보고할 것(작업을 멈추고 알린다):

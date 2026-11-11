@@ -562,6 +562,51 @@ class ApplicationTableTests(unittest.TestCase):
         self.assertFalse(self.page.locator('table').first.is_visible())
         self.assertEqual(self.bot._wait_application_rows(self.page)[0]['request_id'], 'delayed')
 
+    def status_table(self, status):
+        self.page.set_content('''<table id="tblListIssuDtcnInq">
+            <thead><tr><th>발급일</th><th>납세자명</th><th>민원상태</th><th>출력</th></tr></thead>
+            <tbody></tbody></table>''')
+        self.page.evaluate('''status => {
+            window.jQuery = row => ({data: key => row.fixtureData});
+            const row = document.querySelector('tbody').insertRow();
+            row.innerHTML = '<td>2026-11-11</td><td>Test User</td><td>' + status + '</td><td>출력</td>';
+            row.fixtureData = {cvlcptId:'new'};
+        }''', status)
+
+    def set_status(self, status):
+        self.page.evaluate("s => { document.querySelectorAll('tbody td')[2].textContent = s; }", status)
+
+    def test_completed_request_is_not_waited_for(self):
+        self.status_table('완료')
+        self.bot.submitted_request_id = 'new'
+        self.bot._refresh_application_page = Mock()
+        self.bot._wait_request_completed()
+        self.bot._refresh_application_page.assert_not_called()
+
+    def test_waits_until_request_status_becomes_complete(self):
+        self.status_table('신청')
+        self.bot.submitted_request_id = 'new'
+        self.bot._refresh_application_page = Mock(
+            side_effect=lambda: self.set_status('완료'))
+        self.page.wait_for_timeout = Mock()
+        with patch.object(APP, 'WETAX_RESULT_WAIT_SEC', 360):
+            self.bot._wait_request_completed()
+        self.bot._refresh_application_page.assert_called_once()
+
+    def test_request_never_completing_stops_without_resubmit(self):
+        self.status_table('신청')
+        self.bot.submitted_request_id = 'new'
+        self.bot._refresh_application_page = Mock()
+        with patch.object(APP, 'WETAX_RESULT_WAIT_SEC', -1):
+            with self.assertRaisesRegex(RuntimeError, '재신청하지 말고'):
+                self.bot._wait_request_completed()
+
+    def test_rejected_request_stops(self):
+        self.status_table('반려')
+        self.bot.submitted_request_id = 'new'
+        with self.assertRaises(RuntimeError):
+            self.bot._wait_request_completed()
+
     def test_identical_tax_labels_have_distinct_tax_ids(self):
         self.page.set_content('<table id="popTxtDtcn"><tbody></tbody></table>')
         self.page.evaluate('''() => {

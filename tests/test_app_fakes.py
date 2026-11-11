@@ -397,6 +397,7 @@ class PrintCertificateTests(unittest.TestCase):
         self.bot.ctx = Mock()
         self.row = Mock()
         self.bot._find_submitted_row = Mock(return_value=self.row)
+        self.bot._wait_request_completed = Mock()
         self.bot.submitted_request_id = 'new'
         self.popup = Mock()
         self.popup.frames = [FakeViewer()]

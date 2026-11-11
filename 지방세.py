@@ -60,6 +60,7 @@ WETAX_LOGIN = "https://www.wetax.go.kr/login.do"
 WETAX_DELEGATE = "https://www.wetax.go.kr/etq/taf/tai/i0201/I020102M01.do"
 WETAX_CERT_APPLY = "https://www.wetax.go.kr/etq/etm/cti/G010301M91.do"   # 지방세 과세증명서 발급신청
 WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문서발급 신청내역
+WETAX_RESULT_WAIT_SEC = 360     # 신청 후 민원상태 '완료'를 기다리는 최대 시간(위택스 안내: 5분 후 확인)
 
 # 과세내역 검색: 검색 요청의 응답을 이 시간까지 기다린다. 못 보면 예전처럼 고정 대기 후 표를 읽는다.
 SEARCH_RESPONSE_TIMEOUT_MS = 15000
@@ -1060,13 +1061,48 @@ class WetaxBot:
             self.page.wait_for_timeout(500)
         raise RuntimeError("신청은 제출됐지만 새 신청번호를 확인하지 못했습니다. 재신청 전에 신청내역을 확인해 주세요.")
 
+    def _wait_request_completed(self):
+        """새 신청의 민원상태가 '완료'가 될 때까지 기다린다. 신청 직후(상태 '신청')에는
+        [출력]이 눌려도 창이 열리지 않는다. 위택스 안내는 결과 확인을 5분 뒤로 안내한다.
+        기다리기만 하고 위택스에 신청·제출은 다시 보내지 않는다(화면 새로고침만)."""
+        request_id = self.submitted_request_id
+        started = time.time()
+        last_log = started
+        while True:
+            rows = self._read_application_rows(self.page)
+            row = next((r for r in rows if r["request_id"] == request_id), None)
+            if row is None:
+                raise RuntimeError("신청내역에서 새 신청이 사라졌습니다. 위택스 신청내역을 직접 확인해 주세요.")
+            if row.get("source") != "wetax" or "완료" in row["cells"]:
+                return
+            if any(c in ("반려", "불가", "실패", "취소") for c in row["cells"]):
+                raise RuntimeError("신청이 완료되지 않고 거절·실패 상태입니다. 위택스 신청내역을 직접 확인해 주세요.")
+            waited = time.time() - started
+            if waited > WETAX_RESULT_WAIT_SEC:
+                raise RuntimeError(
+                    f"신청 후 {WETAX_RESULT_WAIT_SEC // 60}분이 지나도 민원상태가 '완료'가 되지 않았습니다. "
+                    "재신청하지 말고 위택스 신청내역에서 직접 확인해 주세요.")
+            if time.time() - last_log >= 30:
+                self.log(f"민원상태 '완료' 대기 중 ({int(waited)}초 경과)")
+                last_log = time.time()
+            for _ in range(20):
+                self.check_stop()
+                self.page.wait_for_timeout(500)
+            self._refresh_application_page()
+
+    def _refresh_application_page(self):
+        self.page.reload(wait_until="domcontentloaded")
+        self._wait_application_rows(self.page)
+
     def print_certificate(self, name: str, label: str = "") -> Path:
         """제출 전후 신청번호를 대조한 새 신청의 PDF만 저장한다."""
         page = self.page
         if "G010401M91" not in page.url:
             page.goto(WETAX_CERT_LIST, wait_until="domcontentloaded")
             page.wait_for_timeout(800)
-        row = self._find_submitted_row(name)
+        self._find_submitted_row(name)
+        self._wait_request_completed()
+        row = self._find_submitted_row(name)     # 새로고침 뒤 같은 신청 행을 다시 확정한다
         row.wait_for(state="visible", timeout=15000)
         self.log(f"출력: 신청번호 {self.submitted_request_id} (PDF 뷰어 열기)")
 

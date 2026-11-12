@@ -46,8 +46,9 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 5. (발급 선택 시) `query_tax_items`: 발급신청 페이지 → 위임자 목록 팝업(iframe `cmnPopup_dlgp`)에서 납세자 검색(이름 셀 정확 일치 우선)·선택 → [발급대상 조회] → 3초 안에 관할칸이 안 보이면 CAPTCHA 자동 풀이, 실패 시 사람 입력 대기(최대 5분) → 관할 전국·세목 전체(전체 선택이 켜진 것 확인) → 연도마다 한 번씩 검색: 연도가 든 검색 요청의 응답을 보고 표가 두 번 연속 같게 읽히면 수집, 다른 연도인데 표가 그대로면 오류, 두 연도에 같은 납세번호가 나오면 처음 연도만 둔다. 이 단계만 최대 3회 재시도.
 6. `_choose_items`: 메인 창 오른쪽에 연도별 표를 그리고 사용자의 체크를 기다린다.
 7. `App._issue` → `issue_selected`: 연도별 재검색 → 선택 항목만 체크 → 실제 체크 상태 재확인 → (여러 연도면) 연도별로 다시 검색해 체크 유지 확인 → 별도 탭에서 제출 전 신청번호 목록 확보 → 확인 → 출력 옵션 체크 → 제출 → 신청내역 화면 이동 확인.
-   - 체크 유지 확인에 실패하면 제출 없이 `SelectionNotRetained`를 올리고, `_issue`가 연도마다 `reopen_target_search`(발급신청 화면부터 조회 팝업까지 새로 열기, 조회와 같은 3회 재시도) → `issue_selected`(그 연도만) → `print_certificate`를 반복한다.
-8. `print_certificate`: 신청내역에서 제출 전 목록에 없던 새 민원 ID 행을 정확히 하나 찾아 [출력] → 팝업의 pdf.js 뷰어(`viewer.jsp`)에서 PDF 원본 bytes를 꺼내 `output/`에 저장 → 저장한 PDF를 모두 연다.
+   - 체크 유지 확인에 실패하면 제출 없이 `SelectionNotRetained`를 올리고, `_issue`가 연도마다 `reopen_target_search`(발급신청 화면부터 조회 팝업까지 새로 열기, 조회와 같은 3회 재시도) → `issue_selected`(그 연도만) → `confirm_submission`을 반복한 뒤, 낸 순서대로 `print_request`로 출력한다.
+8. 제출 직후 `confirm_submission`이 신청내역에서 제출 전 목록에 없던 새 민원 ID 행을 정확히 하나 찾아 그 ID를 확정한다. `print_request`는 그 ID 행의 민원상태가 '완료'가 될 때까지 기다려 [출력] → 팝업의 pdf.js 뷰어(`viewer.jsp`)에서 PDF 원본 bytes를 꺼내 `output/`에 저장 → 저장한 PDF를 모두 연다. `print_certificate`는 둘을 이어 부르는 단축이다.
+   - 일괄 처리(`_batch_worker`)는 사람마다 `_submit`(신청·ID 확정)만 하고 신청번호를 `pending`에 쌓는다. 5건이 되면 `_print_next`로 가장 먼저 낸 것부터 출력하고, 마지막 사람 뒤에 남은 것을 모두 출력한다.
 
 ## 일괄 처리 흐름
 

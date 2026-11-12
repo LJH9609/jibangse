@@ -396,9 +396,12 @@ class PrintCertificateTests(unittest.TestCase):
         self.bot.page = self.page
         self.bot.ctx = Mock()
         self.row = Mock()
-        self.bot._find_submitted_row = Mock(return_value=self.row)
+        self.page.goto.side_effect = lambda url, **kw: setattr(self.page, 'url', url)
+        self.bot._find_submitted_row = Mock(side_effect=lambda name: setattr(
+            self.bot, 'submitted_request_id', 'new'))
+        self.bot._wait_application_rows = Mock()
         self.bot._wait_request_completed = Mock()
-        self.bot.submitted_request_id = 'new'
+        self.bot._request_row = Mock(return_value=self.row)
         self.popup = Mock()
         self.popup.frames = [FakeViewer()]
 
@@ -420,6 +423,8 @@ class PrintCertificateTests(unittest.TestCase):
         self.bot.print_certificate('홍길동')
         self.page.goto.assert_called_once_with(APP.WETAX_CERT_LIST,
                                                wait_until='domcontentloaded')
+        self.bot._wait_request_completed.assert_called_once_with('new')
+        self.bot._request_row.assert_called_once_with('new', '홍길동')
 
     def test_blocked_popup_uses_recorded_window_open_url(self):
         # 팝업 이벤트를 못 받았지만 window.open 호출 URL이 기록된 경우

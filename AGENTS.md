@@ -23,7 +23,7 @@
 │       ├── findings.md            → 아직 못 푼 문제
 │       └── decisions/
 │           ├── index.md           → 결정 목록
-│           └── 0001~0011-*.md     → 개별 결정(배경·대안·결과)
+│           └── 0001~0012-*.md     → 개별 결정(배경·대안·결과)
 ├── wetax/
 │   └── AGENTS.md                  → CAPTCHA 풀이·브라우저 처리, 명단 읽기, 3.12 재실행, IME 패키지 규칙
 └── tests/                         → 오프라인 테스트(로컬 HTML, 실제 CAPTCHA 캡처 fixture)
@@ -43,7 +43,7 @@
 
 - 항상: `docs/standards.md`, `docs/engineering-notes.md`, 건드리는 곳이 `wetax/`면 `wetax/AGENTS.md`.
 - 발급·신청내역·PDF 출력(`issue_selected`, `_read_application_rows`, `_find_submitted_row`, `print_certificate`)을 고치기 전: `docs/business-rules.md` "발급 규칙", `docs/tracking/decisions/0005-*`, `0006-*`, `0008-*`, 그리고 `tests/test_issuance.py`의 해당 테스트.
-- 일괄 처리(`_batch_worker`, `_register_batch`, `_finish_batch`, `wetax/batch.py`, 여러 행 서식 생성)를 고치기 전: `docs/business-rules.md` "명단 엑셀 일괄 처리"와 "발급 규칙", 결정 `0001`, `0005`, `0009`, `0010`. 명단 파일 삭제 조건을 넓히면 중복 발급·개인정보 문제가 생긴다.
+- 일괄 처리(`_batch_worker`, `_register_batch`, `_finish_batch`, `wetax/batch.py`, 여러 행 서식 생성)를 고치기 전: `docs/business-rules.md` "명단 엑셀 일괄 처리"와 "발급 규칙", 결정 `0001`, `0005`, `0009`, `0010`, `0012`. 명단 파일 삭제 조건을 넓히면 중복 발급·개인정보 문제가 생긴다.
 - 비밀번호 저장·config·임시 파일을 고치기 전: `docs/security.md` "비밀번호 관리"와 "임시 위임자 엑셀", 결정 `0007-*`.
 - 조회·등록 사전 확인(`open_target_search`, `_open_delegate_popup`, `search_year`, `collect_tax_items`, `is_delegate_registered`)을 고치기 전: `docs/business-rules.md` "조회 규칙"과 "위임자 등록 규칙", 결정 `0010`, `0011`, `tests/test_issuance.py`의 `WetaxFlowTests`. 표를 고정 시간 뒤에 읽는 코드로 되돌리면 누락이 생긴다.
 - 위택스 화면 선택자가 안 맞아 멈출 때: `docs/engineering-notes.md` "위택스 화면"과 끝의 체크리스트.
@@ -60,7 +60,7 @@
 3. `warm_up_solver`를 데몬 스레드로 먼저 돌리고 `bot = WetaxBot(log, pw, cert_index, threading.Event())` → `bot.start()` → `bot.login()`.
 4. `bot.is_delegate_registered(이름, 주민번호)`가 아니면 `make_delegate_excel()` → `bot.register_delegate()`, 끝나면 `finally`에서 임시 엑셀을 지운다.
 5. `bot.query_tax_items(이름, 주민번호, 연도 목록, 대기함수)`로 조회하고 `세목명`으로 지정 항목만 고른다. 대기함수는 방지문자 자동 풀이가 실패했을 때 불리므로, 사용자에게 열린 브라우저에서 입력해 달라고 알린다(최대 5분 기다린다).
-6. `bot.issue_selected(고른 항목)` 뒤 `bot.print_certificate(이름)`. `SelectionNotRetained`가 나면 연도마다 `reopen_target_search()` → `issue_selected()` → `print_certificate(이름, "YYYY년")`. 등록·발급은 재시도하지 않는다. 끝나면 `bot.close()`.
+6. `bot.issue_selected(고른 항목)` 뒤 바로 `신청번호 = bot.confirm_submission(이름)`, 그다음 `bot.print_request(신청번호, 이름)`(둘을 이어 부르는 `print_certificate(이름)`도 된다). `SelectionNotRetained`가 나면 연도마다 `reopen_target_search()` → `issue_selected()` → `confirm_submission(이름)` 뒤 `print_request(신청번호, 이름, "YYYY년")`. 여러 사람이면 사람마다 신청·`confirm_submission`까지 먼저 하고 출력은 낸 순서대로 나중에 한다('완료' 대기 동안 다음 신청). `confirm_submission`은 다음 신청 전에 불러야 한다. 등록·발급은 재시도하지 않는다. 끝나면 `bot.close()`.
 7. 주민번호는 `normalize_rrn()`으로 맞춰 실행 인자로만 넘기고, 화면 출력(로그 콜백 포함)·파일에 남기지 않는다. 인증서 비밀번호도 출력하지 않는다.
 
 ## 문제가 생기면

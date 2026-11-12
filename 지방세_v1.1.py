@@ -7,7 +7,7 @@
   2단계: 위임자등록서식.xlsx 에 이름/주민번호 입력 (나머지는 기본값)
   3단계: 위임 > 위임자 등록 > 세무사 > 서식 업로드 > 위임자 검증 > 동의 > 등록
 
-실행:  python 지방세.py  (또는 더블클릭)
+실행:  python 지방세_v<버전>.py  (또는 더블클릭)
        어떤 Python으로 띄우든 설치된 3.12를 찾아 자동으로 3.12로 다시 실행한다
        (paddlepaddle이 아직 Python 3.14용 배포가 없어 CAPTCHA 자동 풀이는 3.12에서만
         동작한다. 3.12가 없으면 현재 버전으로 진행하고 자동 풀이만 꺼진다. CAPTCHA_SETUP.md 참고)
@@ -51,8 +51,8 @@ CONFIG_PATH = BASE_DIR / "config.json"
 USER_DATA_DIR = BASE_DIR / ".browser_profile"
 
 # 프로그램 버전. 동작이 바뀌는 변경을 main에 합칠 때 올리고(v1.0 → v1.1, 흐름이 크게 바뀌면 v2.0)
-# 같은 이름으로 git 태그를 단다. 창 제목과 실행 로그 첫 줄에 나와, 로그만 봐도 어느 버전인지 알 수 있다.
-# 파일 이름에는 붙이지 않는다(테스트 로더·문서·바로가기가 지방세.py를 가리킨다).
+# 같은 이름으로 git 태그를 단다. 창 제목과 실행 로그 첫 줄에 나온다.
+# 이 파일 이름도 같이 바꾼다(지방세_<APP_VERSION>.py, git mv). 다르면 테스트가 실패한다.
 APP_VERSION = "v1.1"
 
 WETAX_MAIN = "https://www.wetax.go.kr/main.do"

@@ -40,8 +40,8 @@ OCR도 읽지 못합니다(이전 버전이 매번 실패한 원인). 지금은 
 `paddlepaddle`/`ddddocr`는 아직 Python 3.13/3.14용 배포판이 없어 로컬 OCR은
 3.12에서만 동작합니다. 그래서 프로그램은 시작할 때 자기 버전을 확인하고,
 3.12가 아니면 설치된 3.12(`py -3.12` 또는 표준 설치 경로)를 찾아 **같은 인자로
-자동으로 다시 실행**합니다(`wetax/python_launcher.py`). `python 지방세.py`,
-더블클릭, `py 지방세.py` 어느 쪽으로 띄워도 됩니다.
+자동으로 다시 실행**합니다(`wetax/python_launcher.py`). `python 지방세_v<버전>.py`,
+더블클릭, `py 지방세_v<버전>.py` 어느 쪽으로 띄워도 됩니다.
 
 - 3.12가 설치돼 있지 않으면 안내 문구를 남기고 현재 버전으로 계속 진행합니다
   (자동 풀이만 꺼지고 수동 입력으로 동작). `py install 3.12` 후 다시 실행하세요.
@@ -84,7 +84,7 @@ $env:CAPTCHA_RETRY = "5"               # 2CAPTCHA 업로드 재시도(기본 3)
 $env:CAPTCHA_ANSWER_LENGTH = "6"       # 정답 자릿수(기본 6, 0이면 4~8자리 허용)
 $env:CAPTCHA_DIGITS_ONLY = "1"         # 숫자만 정답으로 인정(기본 1)
 $env:CAPTCHA_DEBUG_DIR = "C:\tmp\logs" # 마지막 캡처 저장 폴더(기본 프로그램 폴더\logs)
-py -3.12 지방세.py
+py -3.12 지방세_v1.1.py   # 이름의 버전은 그때 판
 ```
 
 ## 동작 방식 / 문제 해결

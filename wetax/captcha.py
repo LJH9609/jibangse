@@ -611,7 +611,7 @@ def python_version_hint() -> str:
 
     if sys.version_info >= (3, 13):
         return (f"현재 Python {sys.version_info.major}.{sys.version_info.minor}에서는 paddleocr/ddddocr가 "
-                "설치되지 않습니다. `py -3.12 지방세.py`로 실행하세요.")
+                "설치되지 않습니다. `py -3.12 지방세_v<버전>.py`로 실행하세요.")
     return "py -3.12 -m pip install paddleocr paddlepaddle pillow numpy ddddocr 로 설치하세요."
 
 

@@ -1,13 +1,13 @@
 # 위택스 위임자 등록·지방세 과세증명서 발급 자동화
 
-세무사 한 명이 자기 Windows PC에서 쓰는 Tk GUI 프로그램(Python 3.12, 본체 `지방세.py` 약 1,900줄 + `wetax/` 패키지 약 1,500줄). 세무사 공동인증서로 위택스에 로그인해, 고객(위임자)을 위임 등록하고, 고객의 과세내역을 연도별로 조회해 고른 항목의 지방세 과세증명서를 발급·PDF로 저장한다. 명단 엑셀로 여러 고객을 한 번에 처리할 수도 있다. Playwright로 실제 크롬을 조작한다. 서버·DB·다중 사용자 없음 — 이 규모에 맞지 않는 구조(웹 서버, DB, 설정 프레임워크 등)를 들이지 않는다.
+세무사 한 명이 자기 Windows PC에서 쓰는 Tk GUI 프로그램(Python 3.12, 본체 `지방세_v<버전>.py` 약 1,900줄 + `wetax/` 패키지 약 1,500줄). 세무사 공동인증서로 위택스에 로그인해, 고객(위임자)을 위임 등록하고, 고객의 과세내역을 연도별로 조회해 고른 항목의 지방세 과세증명서를 발급·PDF로 저장한다. 명단 엑셀로 여러 고객을 한 번에 처리할 수도 있다. Playwright로 실제 크롬을 조작한다. 서버·DB·다중 사용자 없음 — 이 규모에 맞지 않는 구조(웹 서버, DB, 설정 프레임워크 등)를 들이지 않는다.
 
 ## 프로젝트 구조
 
 ```
 .
 ├── CLAUDE.md / AGENTS.md          → 이 파일(같은 내용). 전체 개요와 최우선 규칙
-├── 지방세.py                      → 앱 본체: GUI(App) + 위택스 조작(WetaxBot) + 서식 생성·비밀번호 저장
+├── 지방세_v<버전>.py                      → 앱 본체: GUI(App) + 위택스 조작(WetaxBot) + 서식 생성·비밀번호 저장
 ├── 위임자등록서식.xlsx            → 위택스 원본 업로드 서식(다시 저장 금지)
 ├── CAPTCHA_SETUP.md               → 사용자용 CAPTCHA 설치·설정 안내
 ├── docs/
@@ -23,7 +23,7 @@
 │       ├── findings.md            → 아직 못 푼 문제
 │       └── decisions/
 │           ├── index.md           → 결정 목록
-│           └── 0001~0012-*.md     → 개별 결정(배경·대안·결과)
+│           └── 0001~0013-*.md     → 개별 결정(배경·대안·결과)
 ├── wetax/
 │   └── AGENTS.md                  → CAPTCHA 풀이·브라우저 처리, 명단 읽기, 3.12 재실행, IME 패키지 규칙
 └── tests/                         → 오프라인 테스트(로컬 HTML, 실제 CAPTCHA 캡처 fixture)
@@ -53,9 +53,9 @@
 
 ## AI 세션에서 조회·발급할 때
 
-대화 중에 AI가 고객 과세증명서를 받을 때는 GUI를 띄우지 않고, 임시 스크립트에서 `지방세.py`의 `WetaxBot`을 `App._worker`와 같은 순서로 부른다. `docs/contracts.md`의 "API가 없다"는 다른 프로그램이 쓰는 공개 API가 없다는 뜻이고 이 방식을 막는 말이 아니다.
+대화 중에 AI가 고객 과세증명서를 받을 때는 GUI를 띄우지 않고, 임시 스크립트에서 `지방세_v<버전>.py`의 `WetaxBot`을 `App._worker`와 같은 순서로 부른다. `docs/contracts.md`의 "API가 없다"는 다른 프로그램이 쓰는 공개 API가 없다는 뜻이고 이 방식을 막는 말이 아니다.
 
-1. `py -3.12`로 실행한다. 저장소 폴더를 `sys.path`에 넣고 `importlib.util.spec_from_file_location`으로 `지방세.py`를 불러온다(파일 이름이 한글이라 `import`문으로는 못 부른다).
+1. `py -3.12`로 실행한다. 저장소 폴더를 `sys.path`에 넣고 루트의 `지방세_v*.py`(하나뿐)를 찾아 `importlib.util.spec_from_file_location`으로 불러온다(이름이 한글이고 버전마다 바뀌어 `import`문으로는 못 부른다).
 2. 인증서 비밀번호는 `load_config()`의 `cert_password`를 `_unprotect()`로 푼다(없으면 GUI에서 한 번 저장해야 한다). 순번은 `cert_index`. `config.json`은 바꾸지 않는다.
 3. `warm_up_solver`를 데몬 스레드로 먼저 돌리고 `bot = WetaxBot(log, pw, cert_index, threading.Event())` → `bot.start()` → `bot.login()`.
 4. `bot.is_delegate_registered(이름, 주민번호)`가 아니면 `make_delegate_excel()` → `bot.register_delegate()`, 끝나면 `finally`에서 임시 엑셀을 지운다.

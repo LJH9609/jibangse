@@ -102,6 +102,13 @@ def app_mock():
     return app
 
 
+class VersionFileNameTests(unittest.TestCase):
+    def test_file_name_matches_app_version(self):
+        # 버전을 올리면 파일 이름도 같이 바꾼다(결정 0013). 루트의 .py는 앱 본체 하나뿐이어야 한다.
+        root_py = sorted(p.name for p in SOURCE.parent.glob('*.py'))
+        self.assertEqual(root_py, [f'지방세_{APP.APP_VERSION}.py'])
+
+
 class TemporaryExcelTests(unittest.TestCase):
     def test_delete_failure_warns_without_hiding_registration_error(self):
         app = app_mock()

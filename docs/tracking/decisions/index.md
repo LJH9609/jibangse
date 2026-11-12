@@ -14,3 +14,4 @@
 | [0010](0010-registration-precheck.md) | 등록 전에 위택스 위임자 목록을 읽어 이미 등록된 고객은 건너뛴다 | 확정 |
 | [0011](0011-search-completion.md) | 과세내역 검색은 고정 대기가 아니라 응답과 표 갱신을 보고 읽는다 | 확정 |
 | [0012](0012-submit-first-print-later.md) | 일괄 발급은 신청을 먼저 내고, '완료'를 기다리는 동안 다음 사람을 신청한다 | 확정 |
+| [0013](0013-version-in-file-name.md) | 앱 본체 파일 이름에 버전을 붙인다(`지방세_<APP_VERSION>.py`) | 확정 |

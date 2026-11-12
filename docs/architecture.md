@@ -5,7 +5,7 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 ## 구성 요소와 의존 방향
 
 ```
-지방세.py (앱)
+지방세_v<버전>.py (앱)
  ├─ 시작 시 → wetax.python_launcher   : 3.12가 아니면 3.12로 다시 실행하고 현재 프로세스 종료
  ├─ App (Tk, 메인 스레드)             : 입력 폼·진행 로그·발급 항목 선택 표
  │    ├─ → wetax.ime                  : 이름 칸 한글 조합 글꼴 크기 동기화 (imm32)
@@ -18,16 +18,16 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 
 | 구성 요소 | 역할 | 의존 방향 |
 |---|---|---|
-| `지방세.py` `App` | 입력 검증, 설정 저장, 작업 투입, 선택 UI, 결과 알림, OCR 미리 적재 시작 | → WetaxBot, wetax.ime, wetax.captcha(`warm_up_solver`) |
-| `지방세.py` `WetaxBot` | 로그인·위임자 등록·조회·발급·PDF 추출 | → Playwright, win32, wetax.captcha_browser |
-| `지방세.py` 모듈 함수 | 서식 엑셀 생성, 주민번호 정규화, 비밀번호 암·복호화, config 입출력 | 없음 (파일·pywin32만) |
+| `지방세_v<버전>.py` `App` | 입력 검증, 설정 저장, 작업 투입, 선택 UI, 결과 알림, OCR 미리 적재 시작 | → WetaxBot, wetax.ime, wetax.captcha(`warm_up_solver`) |
+| `지방세_v<버전>.py` `WetaxBot` | 로그인·위임자 등록·조회·발급·PDF 추출 | → Playwright, win32, wetax.captcha_browser |
+| `지방세_v<버전>.py` 모듈 함수 | 서식 엑셀 생성, 주민번호 정규화, 비밀번호 암·복호화, config 입출력 | 없음 (파일·pywin32만) |
 | `wetax.captcha_browser` | 화면(메인+iframe)에서 CAPTCHA 찾기·캡처·입력·확인·오답 처리 | → wetax.captcha, Playwright 객체(인자로 받음) |
 | `wetax.captcha` | 이미지 bytes → 숫자 6자리 문자열 | → 2CAPTCHA/OCR 라이브러리 (모두 선택 설치) |
 | `wetax.batch` | 일괄 처리 명단 엑셀 읽기·검사 → 사람 목록 | → openpyxl(선택 설치, 읽기 전용) |
 | `wetax.python_launcher` | 인터프리터 버전 확인·재실행 | 없음 |
 | `wetax.ime` | Windows IME 조합창 글꼴 설정 | 없음 |
 
-`wetax/` 패키지는 `지방세.py`를 절대 참조하지 않는다. 앱이 패키지를 쓰는 한 방향뿐이다.
+`wetax/` 패키지는 `지방세_v<버전>.py`를 절대 참조하지 않는다. 앱이 패키지를 쓰는 한 방향뿐이다.
 
 ## 스레드 경계
 

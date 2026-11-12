@@ -3,7 +3,7 @@
 ## 실행 환경
 
 - 개발·테스트·실행은 Python 3.12 기준이다. OCR 패키지(paddlepaddle, ddddocr)가 3.13 이상을 지원하지 않는다.
-- 테스트는 `py -3.12 -m pytest -q`로 돌린다. 다른 버전으로 돌리면 `tests/test_issuance.py`가 `지방세.py`를 불러오는 순간 3.12 재실행이 일어나 GUI가 뜨고 테스트 프로세스가 끝난다.
+- 테스트는 `py -3.12 -m pytest -q`로 돌린다. 다른 버전으로 돌리면 `tests/test_issuance.py`가 앱 본체를 불러오는 순간 3.12 재실행이 일어나 GUI가 뜨고 테스트 프로세스가 끝난다.
 - 대상 OS는 Windows뿐이다(DPAPI, win32 창 조작, imm32, `os.startfile`).
 
 ## 검증 게이트 (커밋 전)
@@ -16,11 +16,11 @@
 - 테스트는 오프라인이다. 위택스·2CAPTCHA에 접속하는 테스트, 실제 고객 이름·주민번호가 들어간 테스트는 금지.
 - 브라우저 동작 테스트는 Playwright로 로컬 HTML(`page.set_content`)을 띄워 위택스 마크업을 흉내 낸다. 위택스 실측 마크업이 바뀌면 흉내 HTML도 같이 바꾼다.
 - `tests/fixtures/wetax_captcha/*.png`는 파일 이름이 정답이다. 새 캡처를 넣을 때 이름을 정답 6자리로 짓는다.
-- 저장소 루트의 `.py` 파일은 `지방세.py` 하나여야 한다. `tests/test_issuance.py`가 루트의 첫 `*.py`를 앱으로 불러온다.
+- 저장소 루트의 `.py` 파일은 앱 본체 `지방세_v<버전>.py` 하나여야 한다. 테스트가 루트의 첫 `*.py`를 앱으로 불러온다.
 
 ## 모듈 경계
 
-- `wetax/`는 `지방세.py`를 import하지 않는다.
+- `wetax/`는 앱 본체(`지방세_v<버전>.py`)를 import하지 않는다.
 - `wetax/batch.py`는 명단을 읽고 검사하고, 빈 양식을 새로 만드는 것만 한다. 브라우저·GUI·파일 삭제를 하지 않는다. 사용자가 채운 명단 파일을 저장(쓰기)하는 코드는 금지 — 쓰기는 `make_template`의 새 빈 양식뿐이다.
 - 빈 양식에 예시 데이터 행을 넣지 않는다. 예시 행을 지우지 않고 실행하면 그 행이 실제 처리 대상이 된다.
 - openpyxl은 사용자 명단을 **읽는** 데만 쓴다. 위택스에 올리는 서식은 openpyxl로 만들지 않는다.
@@ -30,7 +30,7 @@
 ## 선택 설치 의존성
 
 - 2CAPTCHA(`requests`), PaddleOCR, ddddocr, PIL, numpy, openpyxl은 없어도 앱이 떠야 한다. 이들은 함수·생성자 안에서 import하고 ImportError면 "사용 불가"로 처리한다. 파일 맨 위에서 import하면 규칙 위반이다.
-- 필수 패키지(playwright, pywin32, pywinauto)를 추가·변경하면 `지방세.py` 머리 주석의 설치 명령과 `CAPTCHA_SETUP.md` 설치 절을 같이 고친다. 의존성 목록 파일은 따로 없다.
+- 필수 패키지(playwright, pywin32, pywinauto)를 추가·변경하면 앱 본체 머리 주석의 설치 명령과 `CAPTCHA_SETUP.md` 설치 절을 같이 고친다. 의존성 목록 파일은 따로 없다.
 
 ## 스레드
 
@@ -72,5 +72,6 @@
 
 ## 버전
 
-- `APP_VERSION`(`지방세.py`)이 유일한 버전 표기다. 창 제목과 실행 로그 첫 줄에 그대로 나온다. 동작이 바뀌는 변경을 `main`에 합칠 때 올리고 같은 이름의 git 태그를 단다(`docs/operations.md` "버전").
-- 소스 파일 이름에 버전을 붙이지 않는다. 루트의 `.py`는 `지방세.py` 하나여야 한다는 규칙과 충돌하고, 바로가기·문서 참조가 깨진다.
+- 버전은 앱 본체의 `APP_VERSION`과 파일 이름 `지방세_<APP_VERSION>.py` 두 곳에 같게 적는다. 창 제목과 실행 로그 첫 줄에도 나온다. 동작이 바뀌는 변경을 `main`에 합칠 때 둘을 함께 올리고(`git mv`로 이름 바꾸기) 같은 이름의 git 태그를 단다(`docs/operations.md` "버전", 결정 0013).
+- 둘이 다르면 `tests/test_issuance.py`의 `test_file_name_matches_app_version`이 실패한다.
+- 문서에서 앱 본체는 버전을 빼고 `지방세_v<버전>.py`로 적는다. 버전마다 문서를 고치지 않으려는 것이다.

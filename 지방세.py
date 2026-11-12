@@ -53,7 +53,7 @@ USER_DATA_DIR = BASE_DIR / ".browser_profile"
 # 프로그램 버전. 동작이 바뀌는 변경을 main에 합칠 때 올리고(v1.0 → v1.1, 흐름이 크게 바뀌면 v2.0)
 # 같은 이름으로 git 태그를 단다. 창 제목과 실행 로그 첫 줄에 나와, 로그만 봐도 어느 버전인지 알 수 있다.
 # 파일 이름에는 붙이지 않는다(테스트 로더·문서·바로가기가 지방세.py를 가리킨다).
-APP_VERSION = "v1.0"
+APP_VERSION = "v1.1"
 
 WETAX_MAIN = "https://www.wetax.go.kr/main.do"
 WETAX_LOGIN = "https://www.wetax.go.kr/login.do"
@@ -61,6 +61,9 @@ WETAX_DELEGATE = "https://www.wetax.go.kr/etq/taf/tai/i0201/I020102M01.do"
 WETAX_CERT_APPLY = "https://www.wetax.go.kr/etq/etm/cti/G010301M91.do"   # 지방세 과세증명서 발급신청
 WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문서발급 신청내역
 WETAX_RESULT_WAIT_SEC = 360     # 신청 후 민원상태 '완료'를 기다리는 최대 시간(위택스 안내: 5분 후 확인)
+# 일괄 처리: 출력하지 않은 신청이 이만큼 쌓이면 가장 먼저 낸 신청부터 출력한다. 신청내역 첫 화면에서
+# 밀려나지 않게 하려는 한도다(위택스 신청내역 한 화면의 행 수는 미확인, 10행 이상으로 가정).
+PENDING_PRINT_LIMIT = 5
 
 # 과세내역 검색: 검색 요청의 응답을 이 시간까지 기다린다. 못 보면 예전처럼 고정 대기 후 표를 읽는다.
 SEARCH_RESPONSE_TIMEOUT_MS = 15000
@@ -1046,26 +1049,51 @@ class WetaxBot:
                 raise RuntimeError("동일 납세자의 새 신청이 여러 건입니다. 신청내역에서 직접 확인해 주세요.")
             if new_rows:
                 self.submitted_request_id = new_rows[0]["request_id"]
-                if new_rows[0].get("source") == "wetax":
-                    row = self.page.locator(
-                        '#tblListIssuDtcnInq tbody tr[data-wetax-verified-request-id='
-                        + json.dumps(self.submitted_request_id) + ']')
-                else:
-                    pattern = re.compile(r"^\s*" + r"\s*".join(
-                        re.escape(c) for c in self.submitted_request_id) + r"\s*$")
-                    row = self.page.locator("table tbody tr").filter(
-                        has=self.page.locator("td", has_text=pattern))
-                if row.count() != 1:
-                    raise RuntimeError("신청번호에 해당하는 출력 행을 하나로 확인할 수 없습니다.")
-                return row
+                return self._row_locator(new_rows[0])
             self.page.wait_for_timeout(500)
         raise RuntimeError("신청은 제출됐지만 새 신청번호를 확인하지 못했습니다. 재신청 전에 신청내역을 확인해 주세요.")
 
-    def _wait_request_completed(self):
+    def _row_locator(self, row_data):
+        request_id = row_data["request_id"]
+        if row_data.get("source") == "wetax":
+            row = self.page.locator(
+                '#tblListIssuDtcnInq tbody tr[data-wetax-verified-request-id='
+                + json.dumps(request_id) + ']')
+        else:
+            pattern = re.compile(r"^\s*" + r"\s*".join(
+                re.escape(c) for c in request_id) + r"\s*$")
+            row = self.page.locator("table tbody tr").filter(
+                has=self.page.locator("td", has_text=pattern))
+        if row.count() != 1:
+            raise RuntimeError("신청번호에 해당하는 출력 행을 하나로 확인할 수 없습니다.")
+        return row
+
+    def _request_row(self, request_id, name):
+        """이미 확정한 신청번호의 행만 고른다. 납세자 이름이 다르면 출력하지 않는다."""
+        rows = self._read_application_rows(self.page)
+        row = next((r for r in rows if r["request_id"] == request_id), None)
+        if row is None:
+            raise RuntimeError(f"신청내역에서 신청번호 {request_id}를 찾지 못했습니다. "
+                               "재신청하지 말고 위택스 신청내역에서 직접 확인해 주세요.")
+        if name not in row["cells"]:
+            raise RuntimeError(f"신청번호 {request_id}의 납세자 이름이 {name}과 달라 출력하지 않았습니다.")
+        return self._row_locator(row)
+
+    def confirm_submission(self, name: str) -> str:
+        """제출 직후 신청내역에서 새 신청번호를 확정한다. 다음 신청을 내기 전에 불러야 한다 —
+        뒤의 신청도 기준선에 없는 새 행이라 나중에는 이번 신청과 구분하지 못한다."""
+        if "G010401M91" not in self.page.url:
+            self.page.goto(WETAX_CERT_LIST, wait_until="domcontentloaded")
+            self.page.wait_for_timeout(800)
+        self._find_submitted_row(name)
+        self.log(f"신청번호 확인: {self.submitted_request_id}")
+        return self.submitted_request_id
+
+    def _wait_request_completed(self, request_id=None):
         """새 신청의 민원상태가 '완료'가 될 때까지 기다린다. 신청 직후(상태 '신청')에는
         [출력]이 눌려도 창이 열리지 않는다. 위택스 안내는 결과 확인을 5분 뒤로 안내한다.
         기다리기만 하고 위택스에 신청·제출은 다시 보내지 않는다(화면 새로고침만)."""
-        request_id = self.submitted_request_id
+        request_id = request_id or self.submitted_request_id
         started = time.time()
         last_log = started
         while True:
@@ -1096,15 +1124,20 @@ class WetaxBot:
 
     def print_certificate(self, name: str, label: str = "") -> Path:
         """제출 전후 신청번호를 대조한 새 신청의 PDF만 저장한다."""
+        return self.print_request(self.confirm_submission(name), name, label)
+
+    def print_request(self, request_id: str, name: str, label: str = "") -> Path:
+        """confirm_submission으로 확정한 신청번호의 민원상태가 '완료'가 되면 그 행의 PDF만 저장한다.
+        그 사이 다른 신청을 내도 된다(신청번호로만 행을 고른다)."""
         page = self.page
         if "G010401M91" not in page.url:
             page.goto(WETAX_CERT_LIST, wait_until="domcontentloaded")
             page.wait_for_timeout(800)
-        self._find_submitted_row(name)
-        self._wait_request_completed()
-        row = self._find_submitted_row(name)     # 새로고침 뒤 같은 신청 행을 다시 확정한다
+        self._wait_application_rows(page)
+        self._wait_request_completed(request_id)
+        row = self._request_row(request_id, name)     # 새로고침 뒤 같은 신청 행을 다시 확정한다
         row.wait_for(state="visible", timeout=15000)
-        self.log(f"출력: 신청번호 {self.submitted_request_id} (PDF 뷰어 열기)")
+        self.log(f"출력: {name} 신청번호 {request_id} (PDF 뷰어 열기)")
 
         # 팝업 차단 대비: window.open 호출 URL도 기록해 둔다
         page.evaluate("""() => {
@@ -1816,8 +1849,12 @@ class App(tk.Tk):
                                self.stop_btn.configure(state="disabled")))
 
     def _batch_worker(self, people, source, pw, cert_index, do_delegate, do_issue):
-        """명단의 사람마다 등록/발급한다. 한 사람이 실패해도 다음 사람으로 넘어간다."""
+        """명단의 사람마다 등록/발급한다. 한 사람이 실패해도 다음 사람으로 넘어간다.
+        발급은 신청만 먼저 내고, 출력은 민원상태 '완료'를 기다려 낸 순서대로 한다. 출력을 기다리는
+        동안 다음 사람의 신청을 낸다."""
         results = {}          # 명단 순번 -> (상태, 설명)
+        issue = {}            # 명단 순번 -> {"pdfs": [...], "error": 설명 또는 None}
+        pending = []          # 낸 순서대로 (명단 순번, 신청번호, 이름표) — 아직 출력하지 않은 신청
         stopped = False
         fatal = None
         try:
@@ -1838,32 +1875,72 @@ class App(tk.Tk):
                 # 다시 로그인하지 못하는 것은 이 사람만의 문제가 아니므로 아래 사람별 "실패"로 적지 않고
                 # 일괄 처리 전체를 멈춘다(이 사람부터 "미처리"로 남고 명단 파일은 보존된다).
                 bot.ensure_logged_in()
-                pdfs = []
+                submitted = []
                 try:
                     items = bot.query_tax_items(person.name, person.rrn, person.years, self._ask_captcha)
                     if not items:
                         results[i] = ("발급 없음", "조회된 과세내역 없음")
                         continue
+                    issue[i] = {"pdfs": [], "error": None}
                     # 일괄 모드에서는 명단에 적은 연도의 과세내역 전부가 지정된 발급 대상이다.
-                    self._issue(bot, person.name, person.rrn, items, pdfs)
-                    results[i] = ("완료", f"PDF {len(pdfs)}개")
+                    self._submit(bot, person.name, person.rrn, items, submitted)
                 except StopRequested:
-                    if pdfs:
-                        results[i] = ("중지", f"PDF {len(pdfs)}개 저장 후 중지")
                     raise
                 except Exception as e:
-                    detail = str(e)
-                    if pdfs:
-                        detail += f" (이미 저장된 PDF {len(pdfs)}개)"
-                    results[i] = ("실패", detail)
-                    self.log(f"{person.name}: 실패 - {detail}")
+                    if i in issue:
+                        issue[i]["error"] = str(e)     # 결과는 이미 낸 신청을 출력한 뒤 정한다
+                    else:
+                        results[i] = ("실패", str(e))
+                    self.log(f"{person.name}: 실패 - {e}")
+                finally:
+                    # 이미 낸 신청은 실패·중지여도 출력 대상에 남긴다(재신청하면 중복 발급).
+                    pending.extend((i, rid, label) for rid, label in submitted)
+                while len(pending) >= PENDING_PRINT_LIMIT:
+                    self._print_next(bot, people, pending, issue)
+            while pending:
+                self._print_next(bot, people, pending, issue)
         except StopRequested:
             stopped = True
         except Exception as e:
             fatal = str(e)
         finally:
+            self._settle_issue_results(people, results, issue, pending)
             self._finish_batch(people, source, results, stopped, fatal)
             self._reset_buttons()
+
+    def _print_next(self, bot, people, pending, issue):
+        """가장 먼저 낸 신청 하나를 출력한다. 출력 실패는 그 사람의 실패로 적고 다음으로 넘어간다."""
+        i, request_id, label = pending[0]
+        name = people[i].name
+        bot.ensure_logged_in()
+        try:
+            issue[i]["pdfs"].append(bot.print_request(request_id, name, label))
+        except StopRequested:
+            raise
+        except Exception as e:
+            detail = f"출력: {e} (신청번호 {request_id}는 신청됨 - 재신청하지 말고 위택스 신청내역에서 직접 출력)"
+            issue[i]["error"] = issue[i]["error"] or detail
+            self.log(f"{name}: 실패 - {detail}")
+        pending.pop(0)
+
+    def _settle_issue_results(self, people, results, issue, pending):
+        unprinted = {}
+        for i, request_id, _ in pending:
+            unprinted.setdefault(i, []).append(request_id)
+        for i, state in issue.items():
+            if i in results:
+                continue
+            pdfs = len(state["pdfs"])
+            if i in unprinted:
+                ids = ", ".join(unprinted[i])
+                results[i] = ("중지", f"신청 {len(unprinted[i])}건(신청번호 {ids}) 출력 전 중단 - "
+                              "재신청하지 말고 위택스 신청내역에서 직접 출력"
+                              + (f", 저장된 PDF {pdfs}개" if pdfs else ""))
+            elif state["error"]:
+                results[i] = ("실패", state["error"] + (f" (이미 저장된 PDF {pdfs}개)" if pdfs else ""))
+            elif pdfs:
+                results[i] = ("완료", f"PDF {pdfs}개")
+            # 신청도 PDF도 없이 중지된 사람은 결과에 넣지 않는다 -> "미처리"
 
     def _already_registered(self, bot, name, rrn) -> bool:
         """위임자 목록에 이미 있으면 True. 확인 자체가 실패하면(화면 변경 등) 예전처럼 등록을
@@ -1938,20 +2015,51 @@ class App(tk.Tk):
         self.after(0, lambda: box("일괄 처리 결과", msg))
 
     def _issue(self, bot, name, rrn, selected, pdfs):
-        """한 번에 신청한다. 위택스가 연도 간 체크를 유지하지 않으면
-        빠지는 항목이 없도록 연도마다 새 화면에서 따로 신청한다."""
+        """신청을 모두 낸 뒤 낸 순서대로 출력한다. 신청이 도중에 실패해도 이미 낸 신청은 출력하고
+        원래 오류를 올린다."""
+        submitted = []
+        try:
+            self._submit(bot, name, rrn, selected, submitted)
+        except StopRequested:
+            self._log_unprinted(name, submitted)
+            raise
+        except Exception:
+            self._print_submitted(bot, name, submitted, pdfs)
+            raise
+        self._print_submitted(bot, name, submitted, pdfs)
+
+    def _print_submitted(self, bot, name, submitted, pdfs):
+        while submitted:
+            request_id, label = submitted[0]
+            try:
+                pdfs.append(bot.print_request(request_id, name, label))
+            except StopRequested:
+                self._log_unprinted(name, submitted)
+                raise
+            submitted.pop(0)
+
+    def _log_unprinted(self, name, submitted):
+        if submitted:
+            self.log(f"{name}: 신청 {len(submitted)}건(신청번호 "
+                     + ", ".join(rid for rid, _ in submitted)
+                     + ")은 출력하지 못했습니다. 재신청하지 말고 위택스 신청내역에서 직접 출력하세요.")
+
+    def _submit(self, bot, name, rrn, selected, submitted):
+        """한 번에 신청한다. 위택스가 연도 간 체크를 유지하지 않으면 빠지는 항목이 없도록 연도마다
+        새 화면에서 따로 신청한다. 신청마다 제출 직후 신청번호를 확정해 (신청번호, 이름표)를
+        submitted에 더한다. 출력은 하지 않는다."""
         try:
             bot.issue_selected(selected)
         except SelectionNotRetained:
             self.log("연도별로 따로 신청합니다.")
         else:
-            pdfs.append(bot.print_certificate(name))
+            submitted.append((bot.confirm_submission(name), ""))
             return
         for year in sorted({it["year"] for it in selected}):
             # 앞서 한 체크가 화면 밖에 남아 있을 수 있으므로 매번 화면을 새로 연다.
             bot.reopen_target_search(name, rrn, self._ask_captcha)
             bot.issue_selected([it for it in selected if it["year"] == year])
-            pdfs.append(bot.print_certificate(name, f"{year}년"))
+            submitted.append((bot.confirm_submission(name), f"{year}년"))
 
     def _register_with_temporary_excel(self, bot, name, rrn):
         self.log("2단계: 엑셀 생성")

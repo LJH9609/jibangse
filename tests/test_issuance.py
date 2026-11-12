@@ -93,6 +93,10 @@ def app_mock():
     """App 메서드를 직접 부를 때 내부 도우미는 실제 구현을 쓰는 Mock."""
     app = Mock()
     app._delete_temp_excel.side_effect = lambda x: APP.App._delete_temp_excel(app, x)
+    for helper in ('_submit', '_print_submitted', '_log_unprinted', '_print_next',
+                   '_settle_issue_results'):
+        getattr(app, helper).side_effect = (
+            lambda *a, _f=getattr(APP.App, helper): _f(app, *a))
     app._register_with_temporary_excel.side_effect = (
         lambda *a: APP.App._register_with_temporary_excel(app, *a))
     return app
@@ -200,7 +204,7 @@ class SearchRetryTests(unittest.TestCase):
         self.bot.open_target_search.assert_called_once()
 
     def test_worker_retries_query_without_repeating_registration_or_issuance(self):
-        app = Mock()
+        app = app_mock()
         app.years = [2025]
         app.stop_event = self.bot.stop_event
         app._choose_items.return_value = [{'key': 'A'}]
@@ -208,7 +212,8 @@ class SearchRetryTests(unittest.TestCase):
         self.bot.login = Mock()
         self.bot.close = Mock()
         self.bot.issue_selected = Mock()
-        self.bot.print_certificate = Mock(return_value=None)
+        self.bot.confirm_submission = Mock(return_value='new')
+        self.bot.print_request = Mock(return_value=None)
         self.bot.ctx = Mock(pages=[])
         self.bot.open_target_search.side_effect = [RuntimeError('temporary'), None]
         app._ensure_bot.return_value = self.bot
@@ -399,22 +404,51 @@ class MultiYearIssuanceTests(unittest.TestCase):
         self.assertTrue(self.submitted())
 
     def test_retained_path_prints_one_pdf(self):
-        app, bot, pdfs = Mock(), Mock(), []
-        bot.print_certificate.return_value = Path('one.pdf')
+        app, bot, pdfs = app_mock(), Mock(), []
+        bot.confirm_submission.return_value = 'r1'
+        bot.print_request.return_value = Path('one.pdf')
         APP.App._issue(app, bot, 'Test User', '000000-0000000', self.selected, pdfs)
         bot.issue_selected.assert_called_once_with(self.selected)
         bot.reopen_target_search.assert_not_called()
+        bot.print_request.assert_called_once_with('r1', 'Test User', '')
         self.assertEqual(pdfs, [Path('one.pdf')])
 
-    def test_fallback_issues_each_year_on_a_fresh_screen(self):
-        app, bot, pdfs = Mock(), Mock(), []
+    def test_fallback_submits_every_year_before_printing(self):
+        # 연도별 신청은 모두 먼저 내고(신청번호는 제출 직후 확정), 출력은 낸 순서대로 한다.
+        app, bot, pdfs, order = app_mock(), Mock(), [], []
         bot.issue_selected.side_effect = [APP.SelectionNotRetained('lost'), None, None]
-        bot.print_certificate.side_effect = lambda name, label='': Path(f'{label}.pdf')
+        ids = iter(['r2024', 'r2025'])
+        bot.confirm_submission.side_effect = lambda name: order.append('confirm') or next(ids)
+        bot.print_request.side_effect = (
+            lambda rid, name, label='': order.append('print') or Path(f'{label}.pdf'))
         APP.App._issue(app, bot, 'Test User', '000000-0000000', self.selected, pdfs)
         self.assertEqual(bot.reopen_target_search.call_count, 2)
         self.assertEqual([c.args[0] for c in bot.issue_selected.call_args_list[1:]],
                          [[self.selected[0]], [self.selected[1]]])
+        self.assertEqual(order, ['confirm', 'confirm', 'print', 'print'])
+        self.assertEqual([c.args[:3] for c in bot.print_request.call_args_list],
+                         [('r2024', 'Test User', '2024년'), ('r2025', 'Test User', '2025년')])
         self.assertEqual(pdfs, [Path('2024년.pdf'), Path('2025년.pdf')])
+
+    def test_failed_second_submission_still_prints_the_first(self):
+        app, bot, pdfs = app_mock(), Mock(), []
+        bot.issue_selected.side_effect = [APP.SelectionNotRetained('lost'), None,
+                                          RuntimeError('2025 failed')]
+        bot.confirm_submission.return_value = 'r2024'
+        bot.print_request.return_value = Path('2024년.pdf')
+        with self.assertRaisesRegex(RuntimeError, '2025 failed'):
+            APP.App._issue(app, bot, 'Test User', '000000-0000000', self.selected, pdfs)
+        bot.print_request.assert_called_once_with('r2024', 'Test User', '2024년')
+        self.assertEqual(pdfs, [Path('2024년.pdf')])
+
+    def test_stop_before_printing_names_unprinted_requests(self):
+        app, bot, pdfs = app_mock(), Mock(), []
+        bot.confirm_submission.return_value = 'r1'
+        bot.print_request.side_effect = APP.StopRequested()
+        with self.assertRaises(APP.StopRequested):
+            APP.App._issue(app, bot, 'Test User', '000000-0000000', self.selected, pdfs)
+        self.assertIn('r1', app.log.call_args.args[0])
+        self.assertIn('재신청하지 말고', app.log.call_args.args[0])
 
     def test_partial_fallback_failure_reports_saved_pdfs(self):
         app = Mock()
@@ -652,6 +686,26 @@ class ApplicationTableTests(unittest.TestCase):
         self.bot.issue_selected([selected])
         self.assertEqual(self.page.evaluate("sessionStorage.getItem('confirmed')"), '[true,false]')
         self.assertEqual(self.bot.application_ids_before, {'old'})
+
+    def test_request_row_uses_confirmed_id_even_after_later_requests(self):
+        # 가의 신청 뒤에 다른 사람·같은 사람의 신청이 더 생겨도 확정한 신청번호의 행만 고른다.
+        self.page.set_content('''<table id="tblListIssuDtcnInq">
+            <thead><tr><th>납세자명</th><th>민원상태</th><th>출력</th></tr></thead>
+            <tbody></tbody></table>''')
+        self.page.evaluate('''() => {
+            window.jQuery = row => ({data: key => row.fixtureData});
+            for (const [id, who] of [['r3','Other'], ['r2','Test User'], ['r1','Test User']]) {
+                const row = document.querySelector('tbody').insertRow();
+                row.innerHTML = '<td>' + who + '</td><td>완료</td><td>출력</td>';
+                row.fixtureData = {cvlcptId: id};
+            }
+        }''')
+        row = self.bot._request_row('r1', 'Test User')
+        self.assertEqual(row.get_attribute('data-wetax-verified-request-id'), 'r1')
+        with self.assertRaisesRegex(RuntimeError, '납세자 이름이'):
+            self.bot._request_row('r3', 'Test User')
+        with self.assertRaisesRegex(RuntimeError, '재신청하지 말고'):
+            self.bot._request_row('gone', 'Test User')
 
     def test_pdf_download_uses_new_request_popup(self):
         # Synthetic PDF bytes test transport and file handling, not legal certificate validity.
@@ -1320,11 +1374,19 @@ class BatchWorkerTests(unittest.TestCase):
         self.app._ensure_bot.return_value = self.bot
         self.bot.query_tax_items.return_value = [dict(year=2025, key='A')]
 
-        def issue(bot, name, rrn, items, pdfs):
+        self.events = []
+
+        def submit(bot, name, rrn, items, submitted):
+            self.events.append(f'신청 {name}')
             if name == '나':
                 raise RuntimeError('제출 실패')
-            pdfs.append(Path(f'{name}.pdf'))
-        self.app._issue.side_effect = issue
+            submitted.append((f'{name}-r', ''))
+        self.app._submit.side_effect = submit
+
+        def print_request(request_id, name, label=''):
+            self.events.append(f'출력 {request_id}')
+            return Path(f'{name}.pdf')
+        self.bot.print_request.side_effect = print_request
 
     def run_batch(self, source):
         with patch.object(APP.threading, 'Thread'), \
@@ -1336,6 +1398,7 @@ class BatchWorkerTests(unittest.TestCase):
             make_one.return_value = Mock()
             APP.App._batch_worker(self.app, self.people, source, 'pw', 1, True, True)
             self.make_rows, self.make_one = make_rows, make_one
+            self.last_warn = warn
             return info, warn
 
     def test_failure_continues_and_keeps_list_file(self):
@@ -1352,8 +1415,60 @@ class BatchWorkerTests(unittest.TestCase):
         self.assertNotIn('000000-', message)                     # 결과에 주민번호를 쓰지 않는다
         info.assert_not_called()
 
+    def test_everyone_is_submitted_before_waiting_to_print_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            self.run_batch(source)
+        self.assertEqual(self.events, ['신청 가', '신청 나', '신청 다', '출력 가-r', '출력 다-r'])
+        self.assertIn('2행 가: 완료 - PDF 1개', self.warn_message())
+
+    def warn_message(self):
+        return self.last_warn.call_args.args[1]
+
+    def test_pending_limit_prints_oldest_before_next_submission(self):
+        self.people.append(APP_BATCH.Person(5, '라', '000000-0000004', [2025]))
+        with patch.object(APP, 'PENDING_PRINT_LIMIT', 2):
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / '명단.xlsx'
+                source.write_bytes(b'x')
+                self.run_batch(source)
+        self.assertEqual(self.events, ['신청 가', '신청 나', '신청 다', '출력 가-r',
+                                       '신청 라', '출력 다-r', '출력 라-r'])
+
+    def test_print_failure_is_that_persons_failure_and_others_continue(self):
+        def print_request(request_id, name, label=''):
+            if name == '가':
+                raise RuntimeError('완료가 되지 않았습니다')
+            return Path(f'{name}.pdf')
+        self.bot.print_request.side_effect = print_request
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+            self.assertTrue(source.exists())
+        message = warn.call_args.args[1]
+        self.assertIn('2행 가: 실패 - 출력: 완료가 되지 않았습니다 (신청번호 가-r는 신청됨 - 재신청하지 말고', message)
+        self.assertIn('4행 다: 완료 - PDF 1개', message)
+        self.assertEqual(self.app._submit.call_count, 3)          # 출력 실패로 신청을 다시 내지 않는다
+
+    def test_failed_submission_after_one_year_still_prints_that_year(self):
+        def submit(bot, name, rrn, items, submitted):
+            submitted.append((f'{name}-2024', '2024년'))
+            if name == '나':
+                raise RuntimeError('2025 제출 실패')
+            submitted.append((f'{name}-2025', '2025년'))
+        self.app._submit.side_effect = submit
+        self.bot.print_request.side_effect = lambda rid, name, label='': Path(f'{rid}.pdf')
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / '명단.xlsx'
+            source.write_bytes(b'x')
+            info, warn = self.run_batch(source)
+        self.assertIn('나-2024', [c.args[0] for c in self.bot.print_request.call_args_list])
+        self.assertIn('3행 나: 실패 - 2025 제출 실패 (이미 저장된 PDF 1개)', warn.call_args.args[1])
+
     def test_all_success_deletes_list_file(self):
-        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: pdfs.append(Path('x.pdf'))
+        self.app._submit.side_effect = lambda bot, name, rrn, items, submitted: submitted.append(('r', ''))
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / '명단.xlsx'
             source.write_bytes(b'x')
@@ -1362,7 +1477,7 @@ class BatchWorkerTests(unittest.TestCase):
         self.assertIn('명단 파일을 삭제했습니다', info.call_args.args[1])
 
     def test_batch_registration_failure_falls_back_to_one_by_one(self):
-        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: None
+        self.app._submit.side_effect = lambda *a: None
         calls = []
 
         def register(xlsx):
@@ -1379,11 +1494,11 @@ class BatchWorkerTests(unittest.TestCase):
         self.assertIn('3행 나: 실패 - 위임자 등록: 위임자 검증 실패', warn.call_args.args[1])
 
     def test_stop_keeps_list_and_reports_unprocessed(self):
-        def issue(bot, name, rrn, items, pdfs):
+        def submit(bot, name, rrn, items, submitted):
             if name == '나':
                 raise APP.StopRequested()
-            pdfs.append(Path('x.pdf'))
-        self.app._issue.side_effect = issue
+            submitted.append(('가-r', ''))
+        self.app._submit.side_effect = submit
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / '명단.xlsx'
             source.write_bytes(b'x')
@@ -1392,10 +1507,13 @@ class BatchWorkerTests(unittest.TestCase):
         message = warn.call_args.args[1]
         self.assertIn('중지', message)
         self.assertIn('4행 다: 미처리', message)
+        # 이미 낸 가의 신청은 출력하지 않고 멈추되, 재신청하지 말라고 신청번호와 함께 알린다.
+        self.assertIn('2행 가: 중지 - 신청 1건(신청번호 가-r) 출력 전 중단 - 재신청하지 말고', message)
+        self.bot.print_request.assert_not_called()
         self.assertEqual(self.bot.query_tax_items.call_count, 2)
 
     def test_registered_people_are_excluded_from_bulk_form_but_still_issued(self):
-        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: pdfs.append(Path('x.pdf'))
+        self.app._submit.side_effect = lambda bot, name, rrn, items, submitted: submitted.append(('r', ''))
         self.bot.is_delegate_registered.side_effect = lambda name, rrn: name == '나'
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / '명단.xlsx'
@@ -1408,7 +1526,7 @@ class BatchWorkerTests(unittest.TestCase):
         self.assertIn('완료 3명', info.call_args.args[1])
 
     def test_everyone_registered_skips_upload(self):
-        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: pdfs.append(Path('x.pdf'))
+        self.app._submit.side_effect = lambda bot, name, rrn, items, submitted: submitted.append(('r', ''))
         self.bot.is_delegate_registered.return_value = True
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / '명단.xlsx'
@@ -1419,7 +1537,7 @@ class BatchWorkerTests(unittest.TestCase):
         self.assertEqual(self.bot.query_tax_items.call_count, 3)
 
     def test_single_unregistered_person_failure_is_recorded_on_their_row(self):
-        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: None
+        self.app._submit.side_effect = lambda *a: None
         self.bot.is_delegate_registered.side_effect = lambda name, rrn: name != '다'
         self.bot.register_delegate.side_effect = RuntimeError('위임자 검증 실패')
         with tempfile.TemporaryDirectory() as tmp:
@@ -1431,7 +1549,7 @@ class BatchWorkerTests(unittest.TestCase):
         self.bot.register_delegate.assert_called_once()        # 한 명뿐이면 한 명씩 재등록도 없다
 
     def test_lookup_failure_registers_as_before(self):
-        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: None
+        self.app._submit.side_effect = lambda *a: None
         self.bot.is_delegate_registered.side_effect = RuntimeError('팝업 없음')
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / '명단.xlsx'
@@ -1440,7 +1558,7 @@ class BatchWorkerTests(unittest.TestCase):
         self.make_rows.assert_called_once_with([(p.name, p.rrn) for p in self.people])
 
     def test_login_is_checked_before_each_person(self):
-        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: None
+        self.app._submit.side_effect = lambda *a: None
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / '명단.xlsx'
             source.write_bytes(b'x')
@@ -1449,7 +1567,7 @@ class BatchWorkerTests(unittest.TestCase):
 
     def test_failed_relogin_stops_the_batch_instead_of_failing_each_person(self):
         # 다시 로그인하지 못하면 사람마다 로그인 대기를 반복하지 않고 전체를 멈춘다. 남은 사람은 미처리.
-        self.app._issue.side_effect = lambda bot, name, rrn, items, pdfs: pdfs.append(Path('x.pdf'))
+        self.app._submit.side_effect = lambda bot, name, rrn, items, submitted: submitted.append(('r', ''))
         self.bot.ensure_logged_in.side_effect = [None, RuntimeError('로그인 완료를 확인하지 못했습니다.')]
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / '명단.xlsx'
@@ -1461,7 +1579,7 @@ class BatchWorkerTests(unittest.TestCase):
         info.assert_not_called()
         message = warn.call_args.args[1]
         self.assertIn('일괄 처리를 중단했습니다: 로그인 완료를 확인하지 못했습니다.', message)
-        self.assertIn('2행 가: 완료', message)
+        self.assertIn('2행 가: 중지 - 신청 1건', message)      # 낸 신청은 출력 못 하고 남는다
         self.assertIn('3행 나: 미처리', message)
         self.assertIn('4행 다: 미처리', message)
 

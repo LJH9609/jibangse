@@ -61,7 +61,10 @@
 4. `bot.is_delegate_registered(이름, 주민번호)`가 아니면 `make_delegate_excel()` → `bot.register_delegate()`, 끝나면 `finally`에서 임시 엑셀을 지운다.
 5. `bot.query_tax_items(이름, 주민번호, 연도 목록, 대기함수)`로 조회하고 `세목명`으로 지정 항목만 고른다. 대기함수는 방지문자 자동 풀이가 실패했을 때 불리므로, 사용자에게 열린 브라우저에서 입력해 달라고 알린다(최대 5분 기다린다).
 6. `bot.issue_selected(고른 항목)` 뒤 바로 `신청번호 = bot.confirm_submission(이름)`, 그다음 `bot.print_request(신청번호, 이름)`(둘을 이어 부르는 `print_certificate(이름)`도 된다). `SelectionNotRetained`가 나면 연도마다 `reopen_target_search()` → `issue_selected()` → `confirm_submission(이름)` 뒤 `print_request(신청번호, 이름, "YYYY년")`. 여러 사람이면 사람마다 신청·`confirm_submission`까지 먼저 하고 출력은 낸 순서대로 나중에 한다('완료' 대기 동안 다음 신청). `confirm_submission`은 다음 신청 전에 불러야 한다. 등록·발급은 재시도하지 않는다. 끝나면 `bot.close()`.
-7. 주민번호는 `normalize_rrn()`으로 맞춰 실행 인자로만 넘기고, 화면 출력(로그 콜백 포함)·파일에 남기지 않는다. 인증서 비밀번호도 출력하지 않는다.
+7. 여러 사람은 `login()`을 한 번만 하고, 사람마다 `bot.ensure_logged_in()`부터 4~6을 이어 한다(한 브라우저로 처리된다).
+8. 조회 결과 행에는 세목명·과세대상·관할·부과년월만 있고 세액·납부 여부가 없다. 금액·납부 여부는 발급한 PDF(글자 추출 가능)로 본다.
+9. 발급 전에 `output/`의 기존 과세증명서 PDF 본문을 읽어, 이미 받은 연도·항목은 다시 발급하지 않는다. PDF는 `output/`에 저장되므로 필요한 곳으로 복사한다.
+10. 주민번호는 `normalize_rrn()`으로 맞춰 실행 인자로만 넘기고, 화면 출력(로그 콜백 포함)·파일에 남기지 않는다. 인증서 비밀번호도 출력하지 않는다.
 
 ## 문제가 생기면
 

@@ -37,7 +37,7 @@ from wetax.python_launcher import reexec_if_needed
 reexec_if_needed(__file__)
 
 from wetax.captcha import warm_up_solver
-from wetax.batch import BatchListError, make_template, read_batch_list
+from wetax.batch import BatchListError, Person, make_template, read_batch_list
 from wetax.captcha_browser import solve_and_fill_captcha
 from wetax.ime import sync_composition_font
 
@@ -2076,6 +2076,115 @@ class App(tk.Tk):
             self.log(f"위임자등록 임시 엑셀 삭제 실패: {xlsx} ({exc})")
             self.after(0, lambda path=xlsx: messagebox.showwarning(
                 "임시 파일 삭제 실패", f"개인정보가 포함된 임시 엑셀을 직접 삭제해 주세요.\n{path}"))
+
+
+# ----------------------------------------------------------------------------
+# 화면 없이 여러 사람 처리 (AI 세션용, 결정 0014)
+# ----------------------------------------------------------------------------
+class _RunnerBot:
+    """HeadlessRunner가 쓰는 WetaxBot 감싸개. 조회 결과를 로그에 남기고 select로 발급 대상을 고르며,
+    저장한 PDF 경로를 사람별로 모은다. 나머지 호출은 그대로 WetaxBot으로 넘긴다."""
+
+    def __init__(self, bot, runner):
+        self._bot = bot
+        self._runner = runner
+
+    def __getattr__(self, attr):
+        return getattr(self._bot, attr)
+
+    def query_tax_items(self, name, rrn, years, wait_captcha):
+        items = self._bot.query_tax_items(name, rrn, years, wait_captcha)
+        log = self._runner.log
+        for it in items:
+            log(f"조회: {name} | {it.get('year')} | {it.get('세목명')} | {it.get('과세대상')} | "
+                f"{it.get('관할')} | {it.get('부과년월')}")
+        if self._runner.select is None:
+            return items
+        chosen = [it for it in items if self._runner.select(it)]
+        log(f"{name}: 조회 {len(items)}건 중 발급 대상 {len(chosen)}건")
+        return chosen
+
+    def print_request(self, request_id, name, label=""):
+        path = self._bot.print_request(request_id, name, label)
+        self._runner.pdfs.setdefault(name, []).append(path)
+        return path
+
+
+class HeadlessRunner:
+    """화면 없이 여러 사람의 위임 확인·등록과 과세증명서 발급을 처리한다(AI 세션용).
+
+    [명단 엑셀로 일괄 실행]의 코드를 그대로 빌려 쓴다(결정 0009·0012·0014). 순서는
+    전원 위임 확인·등록 → 사람마다 조회·신청만 → 출력은 낸 순서대로 나중에(미출력 신청이
+    PENDING_PRINT_LIMIT건이 되면 가장 먼저 낸 것부터)다. 발급 안전 규칙도 같다.
+    select(항목 dict -> bool)를 주면 조회된 과세내역 중 고른 것만 발급하고, 주지 않으면 일괄 실행처럼 전부 발급한다.
+    결과와 로그에 주민번호를 쓰지 않는다."""
+
+    _batch_worker = App._batch_worker
+    _register_batch = App._register_batch
+    _already_registered = App._already_registered
+    _register_with_temporary_excel = App._register_with_temporary_excel
+    _submit = App._submit
+    _print_next = App._print_next
+    _settle_issue_results = App._settle_issue_results
+
+    def __init__(self, log, select=None):
+        self.log = log
+        self.select = select
+        self.stop_event = threading.Event()
+        self.bot = None
+        self.pdfs = {}        # 이름 -> 이번 실행에서 저장한 PDF 경로들(낸 순서)
+        self.result = None
+
+    @staticmethod
+    def make_people(rows):
+        """[(이름, 주민번호, [연도, ...]), ...] -> Person 목록. 번호(row)는 1부터 결과 표시에만 쓴다."""
+        return [Person(i, str(name).strip(), normalize_rrn(str(rrn)), sorted({int(y) for y in years}))
+                for i, (name, rrn, years) in enumerate(rows, start=1)]
+
+    def run(self, people, pw, cert_index=1, do_delegate=True, do_issue=True):
+        """people를 처리하고 결과를 돌려준다. 끝나면 브라우저를 닫는다.
+        반환: {"results": [(번호, 이름, 상태, 설명), ...], "pdfs": {이름: [경로, ...]},
+               "stopped": bool, "fatal": 오류 문구 또는 None}
+        상태는 완료 / 발급 없음 / 실패 / 중지 / 미처리. '중지'는 신청만 되고 출력 전에 멈춘 것이니
+        재신청하지 말고 위택스 신청내역에서 직접 출력한다."""
+        try:
+            self._batch_worker(list(people), None, pw, cert_index, do_delegate, do_issue)
+        finally:
+            if self.bot is not None:
+                try:
+                    self.bot.close()
+                except Exception as exc:
+                    self.log(f"브라우저 닫기 실패: {exc}")
+        return self.result
+
+    # -- App 대신 쓰는 화면 없는 도우미 -------------------------------------
+    def _ensure_bot(self, pw, cert_index):
+        if self.bot is None:
+            self.bot = WetaxBot(self.log, pw, cert_index, self.stop_event)
+            self.bot.start()
+        return _RunnerBot(self.bot, self)
+
+    def _ask_captcha(self):
+        self.log("[사람 필요] 위택스 브라우저에 자동입력 방지문자 창이 떠 있습니다. "
+                 "문자를 입력하고 확인을 누르면 이어서 진행합니다(최대 5분).")
+
+    def _delete_temp_excel(self, xlsx):
+        try:
+            xlsx.unlink(missing_ok=True)
+        except OSError as exc:
+            self.log(f"위임자등록 임시 엑셀 삭제 실패 - 개인정보가 들어 있으니 직접 지우세요: {xlsx} ({exc})")
+
+    def _finish_batch(self, people, source, results, stopped, fatal):
+        rows = []
+        for i, person in enumerate(people):
+            status, detail = results.get(i, ("미처리", ""))
+            rows.append((person.row, person.name, status, detail))
+            self.log(f"{person.row}번 {person.name}: {status}" + (f" - {detail}" if detail else ""))
+        self.result = {"results": rows, "pdfs": {k: list(v) for k, v in self.pdfs.items()},
+                       "stopped": stopped, "fatal": fatal}
+
+    def _reset_buttons(self):
+        pass
 
 
 if __name__ == "__main__":

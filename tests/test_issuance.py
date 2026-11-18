@@ -1591,6 +1591,87 @@ class BatchWorkerTests(unittest.TestCase):
         self.assertIn('4행 다: 미처리', message)
 
 
+class HeadlessRunnerTests(unittest.TestCase):
+    """AI 세션용 HeadlessRunner(결정 0014): 일괄 실행과 같은 순서로 신청을 먼저 다 내고 출력은 나중에 하며,
+    select로 고른 항목만 발급한다."""
+
+    def setUp(self):
+        self.events = []
+        self.bot = Mock()
+        self.bot.is_delegate_registered.side_effect = lambda name, rrn: name != '나'
+        self.items = {
+            '가': [dict(year=2025, key='A1', 세목명='재산세(주택)', 과세대상='가 주택'),
+                  dict(year=2025, key='A2', 세목명='자동차세 자동차', 과세대상='가 차')],
+            '나': [dict(year=2025, key='B1', 세목명='주민세(개인분)', 과세대상='나')],
+            '다': [dict(year=2024, key='C1', 세목명='재산세(토지)', 과세대상='다 토지')],
+        }
+        self.bot.query_tax_items.side_effect = lambda name, rrn, years, wait: list(self.items[name])
+        self.issued = {}
+
+        def issue_selected(selected):
+            self.issued.setdefault(self.current, []).extend(it['key'] for it in selected)
+        self.bot.issue_selected.side_effect = issue_selected
+
+        def confirm_submission(name):
+            self.events.append(f'신청 {name}')
+            return f'{name}-r'
+        self.bot.confirm_submission.side_effect = confirm_submission
+
+        def print_request(request_id, name, label=''):
+            self.events.append(f'출력 {request_id}')
+            return Path(f'{name}.pdf')
+        self.bot.print_request.side_effect = print_request
+
+        def query(name, rrn, years, wait):
+            self.current = name
+            return list(self.items[name])
+        self.bot.query_tax_items.side_effect = query
+        self.logs = []
+
+    def run_runner(self, select=None):
+        runner = APP.HeadlessRunner(self.logs.append, select=select)
+        people = runner.make_people([('가', '0000000000001', [2025]),
+                                     ('나', '000000-0000002', [2025]),
+                                     ('다', '000000-0000003', [2024, 2024])])
+        with patch.object(APP, 'WetaxBot', return_value=self.bot), \
+                patch.object(APP.threading, 'Thread'), \
+                patch.object(APP, 'make_delegate_excel_rows') as make_rows:
+            make_rows.return_value = Mock()
+            result = runner.run(people, 'pw', 1)
+        self.make_rows = make_rows
+        return result
+
+    def test_submits_everyone_first_then_prints_only_selected_items(self):
+        result = self.run_runner(select=lambda it: it['세목명'].startswith('재산세'))
+        self.assertEqual(self.events, ['신청 가', '신청 다', '출력 가-r', '출력 다-r'])
+        self.assertEqual(self.issued, {'가': ['A1'], '다': ['C1']})   # 자동차세·주민세는 발급하지 않는다
+        self.assertEqual(result['results'], [(1, '가', '완료', 'PDF 1개'),
+                                             (2, '나', '발급 없음', '조회된 과세내역 없음'),
+                                             (3, '다', '완료', 'PDF 1개')])
+        self.assertEqual(result['pdfs'], {'가': [Path('가.pdf')], '다': [Path('다.pdf')]})
+        self.assertFalse(result['stopped'])
+        self.assertIsNone(result['fatal'])
+        self.bot.close.assert_called_once()
+        self.assertNotIn('000000', ' '.join(map(str, self.logs)) + repr(result))   # 주민번호를 남기지 않는다
+
+    def test_without_select_issues_everything_like_batch(self):
+        self.run_runner()
+        self.assertEqual(self.issued, {'가': ['A1', 'A2'], '나': ['B1'], '다': ['C1']})
+
+    def test_registers_only_people_not_yet_registered(self):
+        self.run_runner()
+        self.make_rows.assert_called_once()
+        self.assertEqual([name for name, _ in self.make_rows.call_args.args[0]], ['나'])
+        self.make_rows.return_value.unlink.assert_called_once()   # 임시 위임자 엑셀은 지운다
+
+    def test_fatal_error_closes_browser_and_reports(self):
+        self.bot.login.side_effect = RuntimeError('로그인 완료를 확인하지 못했습니다.')
+        result = self.run_runner()
+        self.assertEqual(result['fatal'], '로그인 완료를 확인하지 못했습니다.')
+        self.assertEqual([r[2] for r in result['results']], ['미처리', '미처리', '미처리'])
+        self.bot.close.assert_called_once()
+
+
 class RegistrationPrecheckTests(unittest.TestCase):
     """등록 전에 위임자 목록을 읽어, 이미 등록된 고객은 등록을 건너뛴다."""
 

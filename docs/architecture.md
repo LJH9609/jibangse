@@ -19,6 +19,7 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 | 구성 요소 | 역할 | 의존 방향 |
 |---|---|---|
 | `지방세_v<버전>.py` `App` | 입력 검증, 설정 저장, 작업 투입, 선택 UI, 결과 알림, OCR 미리 적재 시작 | → WetaxBot, wetax.ime, wetax.captcha(`warm_up_solver`) |
+| `지방세_v<버전>.py` `HeadlessRunner` | AI 세션용 화면 없는 일괄 처리. `App`의 일괄 흐름 메서드를 그대로 빌려 쓰고 화면 부분만 바꾼다(결정 0014). `_RunnerBot`이 조회 항목 고르기·PDF 경로 모으기 | → App 메서드(빌려 씀), WetaxBot |
 | `지방세_v<버전>.py` `WetaxBot` | 로그인·위임자 등록·조회·발급·PDF 추출 | → Playwright, win32, wetax.captcha_browser |
 | `지방세_v<버전>.py` 모듈 함수 | 서식 엑셀 생성, 주민번호 정규화, 비밀번호 암·복호화, config 입출력 | 없음 (파일·pywin32만) |
 | `wetax.captcha_browser` | 화면(메인+iframe)에서 CAPTCHA 찾기·캡처·입력·확인·오답 처리 | → wetax.captcha, Playwright 객체(인자로 받음) |
@@ -32,7 +33,7 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 ## 스레드 경계
 
 - 메인 스레드: Tk만. 브라우저 객체를 만지지 않는다.
-- 브라우저 스레드: `_browser_loop`가 큐에서 `(함수, 인자)` 작업을 하나씩 꺼내 실행한다. 한 명 실행은 `_worker`, 명단 일괄 실행은 `_batch_worker`다. Playwright 동기 API는 만든 스레드에서만 쓸 수 있어서 브라우저를 소유한 이 스레드 하나가 앱 수명 내내 산다.
+- 브라우저 스레드: `_browser_loop`가 큐에서 `(함수, 인자)` 작업을 하나씩 꺼내 실행한다. 한 명 실행은 `_worker`, 명단 일괄 실행은 `_batch_worker`다. `HeadlessRunner`는 Tk가 없으므로 부른 스레드 하나에서 브라우저까지 다룬다. Playwright 동기 API는 만든 스레드에서만 쓸 수 있어서 브라우저를 소유한 이 스레드 하나가 앱 수명 내내 산다.
 - 경계를 넘는 것: 메인→브라우저는 큐 작업과 `stop_event`, 브라우저→메인은 `self.after(0, …)`로 예약한 콜백(로그 추가, 메시지 창, 선택 표 그리기)뿐. 선택 표 결과는 `threading.Event` + 공유 리스트로 돌려받는다.
 - 보조 스레드: `warm_up_solver`가 OCR 모델을 미리 적재한다(발급 단계를 켠 경우만).
 - 창을 닫으면 큐에 `None`을 넣어 루프를 끝내고 브라우저를 닫는다. 최대 5초 기다린 뒤 창을 파괴한다.

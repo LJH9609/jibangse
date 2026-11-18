@@ -27,6 +27,7 @@
 | 저장 폴더 열기 버튼 | 구현·테스트 통과 | `OutputFolderTests` |
 | 명단 엑셀 일괄 처리(전 행 검사, 전원 일괄 등록 + 실패 시 한 명씩, 사람별 전체 발급, 실패해도 계속, 결과 요약, 전원 성공 시 명단 삭제) | 구현·테스트 통과(모의 객체·로컬 파일) | `BatchListTests`, `MultiRowDelegateExcelTests`, `BatchWorkerTests`. 실제 위택스에서 여러 행 서식 업로드는 미확인 |
 | 명단 양식 받기(빈 양식 저장·열기) | 구현·테스트 통과 | `BatchTemplateTests` |
+| AI 세션용 화면 없는 일괄 처리 `HeadlessRunner`(일괄 실행 코드 그대로, 신청 먼저·출력 나중, `select`로 항목 고르기, 결과·PDF 경로 반환) | 구현·테스트 통과(모의 객체) | `HeadlessRunnerTests`. 결정 0014 |
 | 등록 전 위임자 목록 확인(이미 등록된 고객은 등록 건너뜀, 일괄은 미등록자만 서식에 넣음, 확인 실패 시 예전처럼 등록) | 구현·테스트 통과(모의 객체·로컬 HTML) | `RegistrationPrecheckTests`, `test_is_delegate_registered_only_reads_the_list`, `test_registered_people_are_excluded_from_bulk_form_but_still_issued` |
 | 과세내역 검색 완료 판정(응답·표 안정 확인, HTTP 오류·직전 연도 표 그대로면 멈춤, 응답 못 보면 고정 대기) | 구현·테스트 통과(로컬 HTML) | `test_search_waits_for_slow_response_instead_of_reading_an_empty_table`, `test_table_left_unchanged_for_another_year_stops`, `test_no_request_falls_back_to_fixed_wait`, `test_same_rows_redrawn_for_another_year_are_accepted`(같은 행이 새로 그려지면 통과) |
 | 일괄 처리 사람별 발급 전 로그인 확인(재로그인 실패면 일괄 중단), 연도 간 중복 납세번호 1건만 유지, 세목 전체 선택 확인 | 구현·테스트 통과 | `SessionAndCollectionTests`, `test_login_is_checked_before_each_person`, `test_failed_relogin_stops_the_batch_instead_of_failing_each_person`, `test_missing_or_unreflected_select_all_stops` |

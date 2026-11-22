@@ -16,3 +16,5 @@
 | [0012](0012-submit-first-print-later.md) | 일괄 발급은 신청을 먼저 내고, '완료'를 기다리는 동안 다음 사람을 신청한다 | 확정 |
 | [0013](0013-version-in-file-name.md) | 앱 본체 파일 이름에 버전을 붙인다(`지방세_<APP_VERSION>.py`) | 확정 |
 | [0014](0014-headless-runner-for-ai.md) | AI 세션은 일괄 실행 코드를 그대로 빌린 HeadlessRunner로 발급한다 | 확정 |
+| [0015](0015-batch-identity-and-wait.md) | 중복 고객의 연도를 합치고, 명단 순번으로 PDF를 구분하며, 신청번호 확인부터 대기 시간을 센다 | 설계 확정 |
+| [0016](0016-official-print-copy.md) | 공식 인쇄본 한 개를 저장하고, 저장 미확인 건은 신청번호를 남겨 출력만 진행한다 | 설계 확정 |

@@ -356,18 +356,6 @@ class BrowserAliveTests(unittest.TestCase):
 PDF = b'%PDF-1.4\nsynthetic\n%%EOF'
 
 
-class FakeViewer:
-    url = 'https://test.invalid/viewer.jsp'
-
-    def __init__(self, data=PDF, ready=True):
-        self.data, self.ready = data, ready
-
-    def evaluate(self, script):
-        if 'getData' in script:
-            return base64.b64encode(self.data).decode()
-        return self.ready
-
-
 class PopupContext:
     def __init__(self, popup):
         self.value = popup
@@ -403,7 +391,11 @@ class PrintCertificateTests(unittest.TestCase):
         self.bot._wait_request_completed = Mock()
         self.bot._request_row = Mock(return_value=self.row)
         self.popup = Mock()
-        self.popup.frames = [FakeViewer()]
+        self.popup.frames = []
+        self.popup.main_frame.evaluate.return_value = 0
+        patcher = patch.object(APP, 'render_pdf', return_value=PDF)
+        self.render_pdf = patcher.start()
+        self.addCleanup(patcher.stop)
 
     def saved(self):
         return sorted(p.name for p in self.out.iterdir())
@@ -441,23 +433,27 @@ class PrintCertificateTests(unittest.TestCase):
             self.bot.print_certificate('홍길동')
         self.assertEqual(self.saved(), [])
 
-    def test_non_pdf_data_is_not_saved(self):
-        self.popup.frames = [FakeViewer(data=b'<html>error</html>')]
+    def test_render_failure_closes_popup_without_saving(self):
+        self.render_pdf.side_effect = APP.OfficialPrintError('인쇄 결과가 PDF 형식이 아닙니다.')
         self.page.expect_popup.return_value = PopupContext(self.popup)
-        with self.assertRaisesRegex(RuntimeError, 'PDF 데이터가 올바르지 않습니다'):
+        with self.assertRaisesRegex(RuntimeError, '인쇄 결과가 PDF 형식이 아닙니다'):
             self.bot.print_certificate('홍길동')
         self.assertEqual(self.saved(), [])
+        self.popup.close.assert_called_once()
 
     def test_viewer_never_ready_times_out(self):
-        self.popup.frames = [FakeViewer(ready=False)]
+        from wetax.official_print import render_pdf
+        self.render_pdf.side_effect = render_pdf
         self.page.expect_popup.return_value = PopupContext(self.popup)
-        with self.assertRaisesRegex(RuntimeError, 'PDF 뷰어를 읽지 못했습니다'):
+        with self.assertRaisesRegex(RuntimeError, 'PDF 뷰어 또는 공식 프린터 버튼'):
             self.bot.print_certificate('홍길동')
         # 0.5초 × 120회 = 최대 60초 대기
         self.assertEqual(self.popup.wait_for_timeout.call_count, 120)
         self.assertEqual(self.saved(), [])
 
     def test_stop_during_viewer_wait(self):
+        from wetax.official_print import render_pdf
+        self.render_pdf.side_effect = render_pdf
         stop = threading.Event()
         self.bot.stop_event = stop
         self.popup.frames = []

@@ -18,7 +18,7 @@
 | 연도별 "전체 선택" | 구현·테스트 통과 | `SelectAllGuiTests` |
 | 선택 항목만 체크·재확인·제출 | 구현·테스트 통과 | `IssuanceTests`, `test_browser_submission_checks_only_selected_row` |
 | 여러 연도 한 번에 신청 + 체크 유지 확인, 유지 안 되면 연도별 신청으로 전환 | 구현·테스트 통과(모의 객체). 위택스가 실제로 어느 쪽으로 동작하는지는 미확인 | `MultiYearIssuanceTests` |
-| 제출 전후 민원 ID 대조, 새 신청 PDF만 저장 | 구현·테스트 통과 | `ApplicationTableTests`, `test_pdf_download_uses_new_request_popup` |
+| 제출 전후 민원 ID 대조, 새 신청의 공식 인쇄본 PDF만 저장 | 구현·오프라인 테스트 통과, 실제 위택스 화면 대조 전 | `ApplicationTableTests`, 결정 0016 |
 | CAPTCHA 자동 풀이(2CAPTCHA/PaddleOCR/ddddocr) + 사람 입력 폴백 | 구현·테스트 통과 | `tests/test_captcha*.py`, 실측 캡처 6장 중 4장 이상 인식 조건 통과 |
 | CAPTCHA 확인 버튼: 입력칸 근처만, 없으면 Enter / 풀이 중 중지 반응 / 2CAPTCHA https | 구현·테스트 통과 | `test_confirm_never_clicks_unrelated_confirm_button_elsewhere_on_page`, `StopDuringSolveTests` |
 | Python 3.12 자동 재실행 | 구현·테스트 통과 | `tests/test_python_launcher.py`(3.14→3.12 실측 포함) |

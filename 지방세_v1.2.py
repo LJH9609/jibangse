@@ -11,7 +11,7 @@
        어떤 Python으로 띄우든 설치된 3.12를 찾아 자동으로 3.12로 다시 실행한다
        (paddlepaddle이 아직 Python 3.14용 배포가 없어 CAPTCHA 자동 풀이는 3.12에서만
         동작한다. 3.12가 없으면 현재 버전으로 진행하고 자동 풀이만 꺼진다. CAPTCHA_SETUP.md 참고)
-필요:  py -3.12 -m pip install playwright pywin32 pywinauto
+필요:  py -3.12 -m pip install playwright pywin32 pywinauto pypdfium2
        py -3.12 -m playwright install chromium
        (CAPTCHA 자동 풀이: py -3.12 -m pip install paddleocr paddlepaddle pillow numpy ddddocr,
         또는 requests + TWOCAPTCHA_API_KEY. 아무 것도 없으면 기존처럼 수동 입력으로 폴백)
@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -40,6 +41,7 @@ from wetax.captcha import warm_up_solver
 from wetax.batch import BatchListError, Person, make_template, read_batch_list
 from wetax.captcha_browser import solve_and_fill_captcha
 from wetax.ime import sync_composition_font
+from wetax.official_print import OfficialPrintError, PRINT_INIT_SCRIPT, render_pdf
 
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -53,7 +55,7 @@ USER_DATA_DIR = BASE_DIR / ".browser_profile"
 # 프로그램 버전. 동작이 바뀌는 변경을 main에 합칠 때 올리고(v1.0 → v1.1, 흐름이 크게 바뀌면 v2.0)
 # 같은 이름으로 git 태그를 단다. 창 제목과 실행 로그 첫 줄에 나온다.
 # 이 파일 이름도 같이 바꾼다(지방세_<APP_VERSION>.py, git mv). 다르면 테스트가 실패한다.
-APP_VERSION = "v1.1"
+APP_VERSION = "v1.2"
 
 WETAX_MAIN = "https://www.wetax.go.kr/main.do"
 WETAX_LOGIN = "https://www.wetax.go.kr/login.do"
@@ -61,6 +63,8 @@ WETAX_DELEGATE = "https://www.wetax.go.kr/etq/taf/tai/i0201/I020102M01.do"
 WETAX_CERT_APPLY = "https://www.wetax.go.kr/etq/etm/cti/G010301M91.do"   # 지방세 과세증명서 발급신청
 WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문서발급 신청내역
 WETAX_RESULT_WAIT_SEC = 360     # 신청 후 민원상태 '완료'를 기다리는 최대 시간(위택스 안내: 5분 후 확인)
+PRINT_RENDER_WAIT_SEC = 60
+PRINT_CHECK_NEEDED = "신청 완료·출력 확인 필요"
 # 일괄 처리: 출력하지 않은 신청이 이만큼 쌓이면 가장 먼저 낸 신청부터 출력한다. 신청내역 첫 화면에서
 # 밀려나지 않게 하려는 한도다(위택스 신청내역 한 화면의 행 수는 미확인, 10행 이상으로 가정).
 PENDING_PRINT_LIMIT = 5
@@ -232,6 +236,7 @@ class WetaxBot:
         self.cert_index = max(1, int(cert_index))
         self.pw = None
         self.ctx = None
+        self._print_init_context = None
         self.page = None
         self.last_dialog = None
         self.application_ids_before = None
@@ -1129,6 +1134,19 @@ class WetaxBot:
     def print_request(self, request_id: str, name: str, label: str = "") -> Path:
         """confirm_submission으로 확정한 신청번호의 민원상태가 '완료'가 되면 그 행의 PDF만 저장한다.
         그 사이 다른 신청을 내도 된다(신청번호로만 행을 고른다)."""
+        try:
+            return self._save_print_request(request_id, name, label)
+        except StopRequested:
+            raise
+        except Exception as exc:
+            # Playwright 오류에는 접속 주소 또는 PDF 이미지가 포함될 수 있다.
+            detail = "공식 인쇄본을 저장하지 못했습니다."
+            if type(exc) in (RuntimeError, OfficialPrintError):
+                detail = str(exc)
+            raise OfficialPrintError(f"{PRINT_CHECK_NEEDED}: 신청번호 {request_id}. {detail} "
+                                     "재신청하지 말고 위택스 신청내역에서 확인·출력하세요.") from None
+
+    def _save_print_request(self, request_id: str, name: str, label: str) -> Path:
         page = self.page
         if "G010401M91" not in page.url:
             page.goto(WETAX_CERT_LIST, wait_until="domcontentloaded")
@@ -1138,6 +1156,9 @@ class WetaxBot:
         row = self._request_row(request_id, name)     # 새로고침 뒤 같은 신청 행을 다시 확정한다
         row.wait_for(state="visible", timeout=15000)
         self.log(f"출력: {name} 신청번호 {request_id} (PDF 뷰어 열기)")
+        if self._print_init_context is not self.ctx:
+            self.ctx.add_init_script(PRINT_INIT_SCRIPT)
+            self._print_init_context = self.ctx
 
         # 팝업 차단 대비: window.open 호출 URL도 기록해 둔다
         page.evaluate("""() => {
@@ -1147,61 +1168,44 @@ class WetaxBot:
         }""")
         popup = None
         try:
-            with page.expect_popup(timeout=15000) as pi:
-                row.locator("button", has_text="출력").click()
-            popup = pi.value
-        except Exception:
-            urls = page.evaluate("() => window.__opened || []")
-            if not urls:
-                raise RuntimeError("출력 창이 열리지 않았습니다.")
-            popup = self.ctx.new_page()
-            popup.goto(urls[-1], wait_until="domcontentloaded")
-        popup.on("dialog", self._on_dialog)
-        self.check_stop()
-
-        # 뷰어 iframe(viewer.jsp) 안의 pdf.js 에서 PDF 원본 추출
-        self.log("PDF 로딩 대기")
-        viewer = None
-        for _ in range(120):  # 최대 60초
-            self.check_stop()
-            for fr in popup.frames:
-                if "viewer.jsp" in fr.url:
-                    viewer = fr
-                    break
-            if viewer is not None:
+            try:
+                with page.expect_popup(timeout=15000) as pi:
+                    row.locator("button", has_text="출력").click()
+                popup = pi.value
+            except StopRequested:
+                raise
+            except Exception:
+                urls = page.evaluate("() => window.__opened || []")
+                if not urls:
+                    raise RuntimeError("출력 창이 열리지 않았습니다.")
+                popup = self.ctx.new_page()
+                popup.goto(urls[-1], wait_until="domcontentloaded")
+            popup.on("dialog", self._on_dialog)
+            self.log("공식 인쇄본 렌더링 대기")
+            data = render_pdf(popup, self.ctx, self.check_stop, PRINT_RENDER_WAIT_SEC,
+                              viewer_url_fragment="/viewer.jsp")
+        finally:
+            if popup is not None:
                 try:
-                    ready = viewer.evaluate(
-                        "() => !!(window.PDFViewerApplication && window.PDFViewerApplication.pdfDocument)")
-                    if ready:
-                        break
+                    popup.close()
                 except Exception:
                     pass
-            # Playwright 이벤트를 처리해야 새 팝업의 iframe 연결도 갱신된다.
-            popup.wait_for_timeout(500)
-        else:
-            raise RuntimeError("PDF 뷰어를 읽지 못했습니다.")
 
-        b64 = viewer.evaluate("""async () => {
-            const d = await window.PDFViewerApplication.pdfDocument.getData();
-            let s = '';
-            for (let i = 0; i < d.length; i += 0x8000)
-                s += String.fromCharCode.apply(null, d.subarray(i, i + 0x8000));
-            return btoa(s);
-        }""")
-        data = base64.b64decode(b64)
-        if not data.startswith(b"%PDF-"):
-            raise RuntimeError("PDF 데이터가 올바르지 않습니다.")
-
+        self.check_stop()
         OUT_DIR.mkdir(exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         suffix = f"_{label}" if label else ""
         out = OUT_DIR / f"지방세과세증명서_{name}{suffix}_{stamp}.pdf"
-        out.write_bytes(data)
-        self.log(f"PDF 저장: {out}")
+        staged = None
         try:
-            popup.close()
-        except Exception:
-            pass
+            with tempfile.NamedTemporaryFile(dir=OUT_DIR, suffix=".tmp", delete=False) as file:
+                staged = Path(file.name)
+                file.write(data)
+            staged.replace(out)
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        self.log(f"PDF 저장: {out}")
         return out
 
 
@@ -1909,7 +1913,7 @@ class App(tk.Tk):
             self._reset_buttons()
 
     def _print_next(self, bot, people, pending, issue):
-        """가장 먼저 낸 신청 하나를 출력한다. 출력 실패는 그 사람의 실패로 적고 다음으로 넘어간다."""
+        """가장 먼저 낸 신청 하나를 출력한다. 실패한 신청번호를 기록하고 다음으로 넘어간다."""
         i, request_id, label = pending[0]
         name = people[i].name
         bot.ensure_logged_in()
@@ -1918,9 +1922,10 @@ class App(tk.Tk):
         except StopRequested:
             raise
         except Exception as e:
-            detail = f"출력: {e} (신청번호 {request_id}는 신청됨 - 재신청하지 말고 위택스 신청내역에서 직접 출력)"
-            issue[i]["error"] = issue[i]["error"] or detail
-            self.log(f"{name}: 실패 - {detail}")
+            detail = str(e).removeprefix(f"{PRINT_CHECK_NEEDED}: ") if isinstance(e, OfficialPrintError) else (
+                f"신청번호 {request_id}: {e}. 재신청하지 말고 위택스 신청내역에서 확인·출력하세요.")
+            issue[i].setdefault("output_errors", []).append(detail)
+            self.log(f"{name}: {PRINT_CHECK_NEEDED} - {detail}")
         pending.pop(0)
 
     def _settle_issue_results(self, people, results, issue, pending):
@@ -1931,11 +1936,17 @@ class App(tk.Tk):
             if i in results:
                 continue
             pdfs = len(state["pdfs"])
+            output_errors = state.get("output_errors", [])
             if i in unprinted:
                 ids = ", ".join(unprinted[i])
                 results[i] = ("중지", f"신청 {len(unprinted[i])}건(신청번호 {ids}) 출력 전 중단 - "
                               "재신청하지 말고 위택스 신청내역에서 직접 출력"
-                              + (f", 저장된 PDF {pdfs}개" if pdfs else ""))
+                              + (f", 저장된 PDF {pdfs}개" if pdfs else "")
+                              + (" / " + " / ".join(output_errors) if output_errors else ""))
+            elif output_errors:
+                details = ([state["error"]] if state["error"] else []) + output_errors
+                results[i] = (PRINT_CHECK_NEEDED, " / ".join(details)
+                              + (f" (이미 저장된 PDF {pdfs}개)" if pdfs else ""))
             elif state["error"]:
                 results[i] = ("실패", state["error"] + (f" (이미 저장된 PDF {pdfs}개)" if pdfs else ""))
             elif pdfs:
@@ -1990,7 +2001,8 @@ class App(tk.Tk):
 
     def _finish_batch(self, people, source, results, stopped, fatal):
         done = sum(1 for status, _ in results.values() if status in ("완료", "발급 없음"))
-        failed = [i for i, (status, _) in results.items() if status == "실패"]
+        failed = [i for i, (status, _) in results.items() if status in ("실패", PRINT_CHECK_NEEDED)]
+        issued_without_pdf = any(status == PRINT_CHECK_NEEDED for status, _ in results.values())
         lines = []
         for i, person in enumerate(people):
             status, detail = results.get(i, ("미처리", ""))
@@ -2006,6 +2018,8 @@ class App(tk.Tk):
         else:
             tail = ("실패하거나 처리하지 못한 사람이 있어 명단 파일을 남겨 두었습니다.\n"
                     "다시 실행하기 전에 완료된 행을 명단에서 지우세요(중복 발급 방지).")
+            if issued_without_pdf:
+                tail += "\n출력 확인이 필요한 행도 명단에서 지우고, 위택스에서 해당 신청번호로 확인·출력하세요."
         head = "일괄 처리가 중지되었습니다." if stopped else (
             f"일괄 처리를 중단했습니다: {fatal}" if fatal else "일괄 처리가 끝났습니다.")
         summary = f"{head}\n완료 {done}명 / 실패 {len(failed)}명 / 전체 {len(people)}명\n\n"
@@ -2029,6 +2043,7 @@ class App(tk.Tk):
         self._print_submitted(bot, name, submitted, pdfs)
 
     def _print_submitted(self, bot, name, submitted, pdfs):
+        failures = []
         while submitted:
             request_id, label = submitted[0]
             try:
@@ -2036,7 +2051,12 @@ class App(tk.Tk):
             except StopRequested:
                 self._log_unprinted(name, submitted)
                 raise
+            except OfficialPrintError as exc:
+                failures.append(str(exc))
+                self.log(f"{name}: {exc}")
             submitted.pop(0)
+        if failures:
+            raise OfficialPrintError("\n".join(failures))
 
     def _log_unprinted(self, name, submitted):
         if submitted:
@@ -2145,8 +2165,8 @@ class HeadlessRunner:
         """people를 처리하고 결과를 돌려준다. 끝나면 브라우저를 닫는다.
         반환: {"results": [(번호, 이름, 상태, 설명), ...], "pdfs": {이름: [경로, ...]},
                "stopped": bool, "fatal": 오류 문구 또는 None}
-        상태는 완료 / 발급 없음 / 실패 / 중지 / 미처리. '중지'는 신청만 되고 출력 전에 멈춘 것이니
-        재신청하지 말고 위택스 신청내역에서 직접 출력한다."""
+        상태는 완료 / 발급 없음 / 신청 완료·출력 확인 필요 / 실패 / 중지 / 미처리.
+        출력 확인이 필요하거나 출력 전에 중지된 신청은 위택스 신청내역에서 같은 신청번호로 확인·출력한다."""
         try:
             self._batch_worker(list(people), None, pw, cert_index, do_delegate, do_issue)
         finally:

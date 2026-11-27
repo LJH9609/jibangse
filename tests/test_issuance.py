@@ -8,6 +8,7 @@ import threading
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -714,22 +715,66 @@ class ApplicationTableTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '재신청하지 말고'):
             self.bot._request_row('gone', 'Test User')
 
-    def test_pdf_download_uses_new_request_popup(self):
-        # Synthetic PDF bytes test transport and file handling, not legal certificate validity.
-        data = b'%PDF-1.4\nsynthetic regression fixture\n%%EOF'
+    def open_print_fixture(self, *, top_level=False, rendered_pages=3, white=False, beforeprint=False):
         history = '''<table><thead><tr><th>신청번호</th><th>납세자</th><th>출력</th></tr></thead>
             <tbody><tr><td>old</td><td>Test User</td><td>
             <button onclick="window.oldClicked=true">출력</button></td></tr>
             <tr><td>new</td><td>Test User</td><td>
-            <button onclick="window.open('/wrapper')">출력</button></td></tr></tbody></table>'''
+            <button onclick="window.open('/customLayout.jsp')">출력</button></td></tr></tbody></table>'''
+        viewer = '''
+            <button id="printButton">Print</button><div id="printContainer"></div>
+            <script>
+              const historyPage = window.top.opener;
+              window.PDFViewerApplication = {pagesCount: 3, pdfDocument: {getData: async () => {
+                historyPage.rawPdfRequested = true;
+                return new TextEncoder().encode('%PDF-1.4 raw fixture');
+              }}};
+              const nativePrint = window.print;
+              const render = async () => {
+                const container = document.querySelector('#printContainer');
+                for (let i = 0; i < RENDERED_PAGES; ++i) {
+                  const canvas = document.createElement('canvas');
+                  canvas.width = 210;
+                  canvas.height = 297;
+                  const ctx = canvas.getContext('2d');
+                  ctx.fillStyle = 'white';
+                  ctx.fillRect(0, 0, 210, 297);
+                  ctx.fillStyle = WHITE ? 'white' : ['red', 'green', 'blue'][i];
+                  ctx.fillRect(20, 20, 170, 257);
+                  if (i === 1) {
+                    const blob = await new Promise(resolve => canvas.toBlob(resolve));
+                    const img = new Image();
+                    img.src = URL.createObjectURL(blob);
+                    container.append(img);
+                    await img.decode();
+                  } else {
+                    container.append(canvas);
+                  }
+                }
+              };
+              if (BEFOREPRINT) {
+                window.addEventListener('beforeprint', render);
+              } else {
+                window.print = async () => {
+                  await render();
+                  nativePrint.call(window);
+                  const container = document.querySelector('#printContainer');
+                  for (const img of container.querySelectorAll('img')) URL.revokeObjectURL(img.src);
+                  container.replaceChildren();
+                };
+              }
+              document.querySelector('#printButton').onclick = () => {
+                historyPage.printClicked = true;
+                setTimeout(() => window.print(), 20);
+              };
+            </script>'''.replace('RENDERED_PAGES', str(rendered_pages)).replace(
+                'WHITE', str(white).lower()).replace('BEFOREPRINT', str(beforeprint).lower())
 
         def serve(route):
-            url = route.request.url
-            if url.endswith('/wrapper'):
-                body = '<iframe src="/viewer.jsp"></iframe>'
-            elif url.endswith('/viewer.jsp'):
-                body = ('<script>window.PDFViewerApplication={pdfDocument:{getData:async()=>'
-                        f'new Uint8Array({list(data)})' + '}};</script>')
+            if route.request.url.endswith('/customLayout.jsp'):
+                body = viewer if top_level else '<iframe src="/viewer.jsp"></iframe>'
+            elif route.request.url.endswith('/viewer.jsp'):
+                body = viewer
             else:
                 body = history
             route.fulfill(status=200, content_type='text/html; charset=utf-8', body=body)
@@ -738,12 +783,76 @@ class ApplicationTableTests(unittest.TestCase):
         self.page.goto('https://test.invalid/G010401M91')
         self.bot.ctx = self.page.context
         self.bot.application_ids_before = {'old'}
+
+    def test_official_print_uses_new_request_popup_and_keeps_page_order(self):
+        for top_level in (False, True):
+            with self.subTest(top_level=top_level):
+                self.context.unroute('**/*')
+                self.open_print_fixture(top_level=top_level)
+                self.assert_official_print()
+
+    def test_official_print_waits_for_beforeprint_render(self):
+        self.open_print_fixture(beforeprint=True)
+        self.assert_official_print()
+
+    def assert_official_print(self):
+        import pypdfium2 as pdfium
+
         with tempfile.TemporaryDirectory() as temp:
             with patch.object(APP, 'OUT_DIR', Path(temp)):
                 out = self.bot.print_certificate('Test User')
-                self.assertEqual(out.read_bytes(), data)
+                self.assertEqual(list(Path(temp).iterdir()), [out])
+                with pdfium.PdfDocument(out) as pdf:
+                    self.assertEqual(len(pdf), 3)
+                    for i, pdf_page in enumerate(pdf):
+                        with closing(pdf_page):
+                            width, height = pdf_page.get_size()
+                            self.assertAlmostEqual(width, 594.96, delta=1)
+                            self.assertAlmostEqual(height, 841.92, delta=1)
+                            self.assertTrue(list(pdf_page.get_objects(
+                                filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE])))
+                            with closing(pdf_page.render(rev_byteorder=True)) as bitmap:
+                                offset = (bitmap.height // 2) * bitmap.stride + (bitmap.width // 2) * bitmap.n_channels
+                                rgb = list(bitmap.buffer[offset:offset + 3])
+                                self.assertEqual(rgb.index(max(rgb)), i)
         self.assertEqual(self.bot.submitted_request_id, 'new')
         self.assertIsNone(self.page.evaluate('window.oldClicked'))
+        self.assertIs(self.page.evaluate('window.printClicked'), True)
+        self.assertIsNone(self.page.evaluate('window.rawPdfRequested'))
+        self.assertEqual(len(self.page.context.pages), 1)
+
+    def test_incomplete_print_render_is_not_replaced_with_internal_pdf(self):
+        self.open_print_fixture(rendered_pages=2)
+        self.assert_print_fails_without_file('인쇄 이미지')
+
+    def test_blank_render_is_not_replaced_with_internal_pdf(self):
+        self.open_print_fixture(white=True)
+        self.assert_print_fails_without_file('빈 쪽')
+
+    def test_wrong_output_page_count_is_not_replaced_with_internal_pdf(self):
+        from playwright.sync_api import Page
+
+        self.open_print_fixture()
+        one_page = self.page.pdf()
+        with patch.object(Page, 'pdf', return_value=one_page):
+            self.assert_print_fails_without_file('쪽수와 다릅니다')
+
+    def test_invalid_pdf_is_not_replaced_with_internal_pdf(self):
+        from playwright.sync_api import Page
+
+        self.open_print_fixture()
+        with patch.object(Page, 'pdf', return_value=b'<html>bad output</html>'):
+            self.assert_print_fails_without_file('PDF 형식이 아닙니다')
+
+    def assert_print_fails_without_file(self, message):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(APP, 'OUT_DIR', Path(temp)), \
+                    patch.object(APP, 'PRINT_RENDER_WAIT_SEC', 1, create=True):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.bot.print_certificate('Test User')
+                self.assertEqual(list(Path(temp).iterdir()), [])
+        self.assertIs(self.page.evaluate('window.printClicked'), True)
+        self.assertIsNone(self.page.evaluate('window.rawPdfRequested'))
         self.assertEqual(len(self.page.context.pages), 1)
 
 
@@ -1455,7 +1564,9 @@ class BatchWorkerTests(unittest.TestCase):
             info, warn = self.run_batch(source)
             self.assertTrue(source.exists())
         message = warn.call_args.args[1]
-        self.assertIn('2행 가: 실패 - 출력: 완료가 되지 않았습니다 (신청번호 가-r는 신청됨 - 재신청하지 말고', message)
+        self.assertIn('2행 가: 신청 완료·출력 확인 필요', message)
+        self.assertIn('신청번호 가-r', message)
+        self.assertIn('재신청하지 말고', message)
         self.assertIn('4행 다: 완료 - PDF 1개', message)
         self.assertEqual(self.app._submit.call_count, 3)          # 출력 실패로 신청을 다시 내지 않는다
 

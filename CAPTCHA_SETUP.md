@@ -53,7 +53,7 @@ OCR도 읽지 못합니다(이전 버전이 매번 실패한 원인). 지금은 
 ### 로컬 OCR (무료 — Python 3.12)
 
 ```powershell
-py -3.12 -m pip install playwright pywin32 pywinauto paddleocr paddlepaddle pillow numpy ddddocr
+py -3.12 -m pip install playwright pywin32 pywinauto pypdfium2 paddleocr paddlepaddle pillow numpy ddddocr
 py -3.12 -m playwright install chromium
 ```
 
@@ -84,7 +84,8 @@ $env:CAPTCHA_RETRY = "5"               # 2CAPTCHA 업로드 재시도(기본 3)
 $env:CAPTCHA_ANSWER_LENGTH = "6"       # 정답 자릿수(기본 6, 0이면 4~8자리 허용)
 $env:CAPTCHA_DIGITS_ONLY = "1"         # 숫자만 정답으로 인정(기본 1)
 $env:CAPTCHA_DEBUG_DIR = "C:\tmp\logs" # 마지막 캡처 저장 폴더(기본 프로그램 폴더\logs)
-py -3.12 지방세_v1.1.py   # 이름의 버전은 그때 판
+$app = (Get-ChildItem 지방세_v*.py).FullName
+py -3.12 $app
 ```
 
 ## 동작 방식 / 문제 해결

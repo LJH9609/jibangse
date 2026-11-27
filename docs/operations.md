@@ -15,7 +15,7 @@ py install 3.12
 py -3.12 --version                      # 3.12.x 확인
 
 # 2) 필수 패키지 — 이것 없이는 실행 불가
-py -3.12 -m pip install playwright pywin32 pywinauto
+py -3.12 -m pip install playwright pywin32 pywinauto pypdfium2
 
 # 3) Playwright 브라우저 — 2) 이후에만 가능
 py -3.12 -m playwright install chromium
@@ -43,7 +43,8 @@ py -3.12 -m pip install requests
 ## 실행
 
 ```powershell
-py -3.12 지방세_v1.1.py   # 이름의 버전은 그때 판(예: v1.1). python으로 띄우거나 더블클릭해도 3.12로 다시 뜬다
+$app = (Get-ChildItem 지방세_v*.py).FullName
+py -3.12 $app   # python으로 띄우거나 더블클릭해도 3.12로 다시 뜬다
 ```
 
 EXE로 만들어 쓰지 않는다. 코드에 EXE 실행 시 경로 처리가 남아 있지만 현재 배포 방식은 스크립트 직접 실행이다.

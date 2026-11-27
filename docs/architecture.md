@@ -20,7 +20,8 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 |---|---|---|
 | `지방세_v<버전>.py` `App` | 입력 검증, 설정 저장, 작업 투입, 선택 UI, 결과 알림, OCR 미리 적재 시작 | → WetaxBot, wetax.ime, wetax.captcha(`warm_up_solver`) |
 | `지방세_v<버전>.py` `HeadlessRunner` | AI 세션용 화면 없는 일괄 처리. `App`의 일괄 흐름 메서드를 그대로 빌려 쓰고 화면 부분만 바꾼다(결정 0014). `_RunnerBot`이 조회 항목 고르기·PDF 경로 모으기 | → App 메서드(빌려 씀), WetaxBot |
-| `지방세_v<버전>.py` `WetaxBot` | 로그인·위임자 등록·조회·발급·PDF 추출 | → Playwright, win32, wetax.captcha_browser |
+| `지방세_v<버전>.py` `WetaxBot` | 로그인·위임자 등록·조회·발급·공식 인쇄본 저장 | → Playwright, win32, wetax.captcha_browser, wetax.official_print |
+| `wetax.official_print` | 공식 프린터 버튼으로 렌더링한 쪽 이미지를 A4 PDF로 만들어 실제 쪽수와 빈 쪽 확인 | → Playwright, pypdfium2 |
 | `지방세_v<버전>.py` 모듈 함수 | 서식 엑셀 생성, 주민번호 정규화, 비밀번호 암·복호화, config 입출력 | 없음 (파일·pywin32만) |
 | `wetax.captcha_browser` | 화면(메인+iframe)에서 CAPTCHA 찾기·캡처·입력·확인·오답 처리 | → wetax.captcha, Playwright 객체(인자로 받음) |
 | `wetax.captcha` | 이미지 bytes → 숫자 6자리 문자열 | → 2CAPTCHA/OCR 라이브러리 (모두 선택 설치) |
@@ -48,7 +49,8 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 6. `_choose_items`: 메인 창 오른쪽에 연도별 표를 그리고 사용자의 체크를 기다린다.
 7. `App._issue` → `issue_selected`: 연도별 재검색 → 선택 항목만 체크 → 실제 체크 상태 재확인 → (여러 연도면) 연도별로 다시 검색해 체크 유지 확인 → 별도 탭에서 제출 전 신청번호 목록 확보 → 확인 → 출력 옵션 체크 → 제출 → 신청내역 화면 이동 확인.
    - 체크 유지 확인에 실패하면 제출 없이 `SelectionNotRetained`를 올리고, `_issue`가 연도마다 `reopen_target_search`(발급신청 화면부터 조회 팝업까지 새로 열기, 조회와 같은 3회 재시도) → `issue_selected`(그 연도만) → `confirm_submission`을 반복한 뒤, 낸 순서대로 `print_request`로 출력한다.
-8. 제출 직후 `confirm_submission`이 신청내역에서 제출 전 목록에 없던 새 민원 ID 행을 정확히 하나 찾아 그 ID를 확정한다. `print_request`는 그 ID 행의 민원상태가 '완료'가 될 때까지 기다려 [출력] → 팝업의 pdf.js 뷰어(`viewer.jsp`)에서 PDF 원본 bytes를 꺼내 `output/`에 저장 → 저장한 PDF를 모두 연다. `print_certificate`는 둘을 이어 부르는 단축이다.
+8. 제출 직후 `confirm_submission`이 신청내역에서 제출 전 목록에 없던 새 민원 ID 행을 정확히 하나 찾아 그 ID를 확정한다. `print_request`는 그 ID 행의 민원상태가 '완료'가 될 때까지 기다린 뒤 [출력] → 뷰어의 공식 프린터 버튼 → 인쇄 이미지 수집 순으로 진행한다. 작성한 A4 PDF의 실제 쪽수와 빈 쪽 여부를 확인하고 `output/`에 저장한다. GUI 한 명 실행은 저장한 PDF를 모두 연다. `print_certificate`는 번호 확인과 출력을 이어 부르는 단축이다.
+   - 출력 실패는 신청번호와 '신청 완료·출력 확인 필요'를 남긴다. 일괄 처리에서는 다음 신청을 계속 출력한다.
    - 일괄 처리(`_batch_worker`)는 사람마다 `_submit`(신청·ID 확정)만 하고 신청번호를 `pending`에 쌓는다. 5건이 되면 `_print_next`로 가장 먼저 낸 것부터 출력하고, 마지막 사람 뒤에 남은 것을 모두 출력한다.
 
 ## 일괄 처리 흐름

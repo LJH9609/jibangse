@@ -83,7 +83,7 @@ def render_pdf(popup, context, check_stop, render_wait_sec, *, viewer_url_fragme
 
         frames = (popup.main_frame,) if viewer == popup.main_frame else (viewer, popup.main_frame)
         for frame in frames:
-            for selector in ("#printButton", "#print", "#secondaryPrintButton", "#secondaryPrint"):
+            for selector in ("#printButton", "#print", "#secondaryPrintButton", "#secondaryPrint", "#btnPrint"):
                 button = frame.locator(f"{selector}:visible")
                 if button.count() == 1 and button.is_enabled():
                     toolbar = button

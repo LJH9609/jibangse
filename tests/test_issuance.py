@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 
-SOURCE = next(Path(__file__).resolve().parents[1].glob('*.py'))
+SOURCE = next(Path(__file__).resolve().parents[1].glob('지방세_v*.py'))
 SPEC = importlib.util.spec_from_file_location('wetax_under_test', SOURCE)
 APP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(APP)
@@ -105,9 +105,11 @@ def app_mock():
 
 class VersionFileNameTests(unittest.TestCase):
     def test_file_name_matches_app_version(self):
-        # 버전을 올리면 파일 이름도 같이 바꾼다(결정 0013). 루트의 .py는 앱 본체 하나뿐이어야 한다.
+        # 버전을 올리면 파일 이름도 같이 바꾼다(결정 0013). 루트의 .py는 앱 본체와 공용 vault_link.py뿐이어야 한다.
+        app_py = sorted(p.name for p in SOURCE.parent.glob('지방세_v*.py'))
+        self.assertEqual(app_py, [f'지방세_{APP.APP_VERSION}.py'])
         root_py = sorted(p.name for p in SOURCE.parent.glob('*.py'))
-        self.assertEqual(root_py, [f'지방세_{APP.APP_VERSION}.py'])
+        self.assertEqual(root_py, sorted(['vault_link.py', f'지방세_{APP.APP_VERSION}.py']))
 
 
 class TemporaryExcelTests(unittest.TestCase):
@@ -257,7 +259,9 @@ class BrowserReuseTests(unittest.TestCase):
             bot = APP.App._ensure_bot(app, 'new-pw', 3)
         self.assertIs(bot, old)
         new_bot.assert_not_called()
-        self.assertEqual((old.cert_password, old.cert_index), ('new-pw', 3))
+        self.assertEqual(old.cert_index, 3)
+        self.assertTrue(old.cert_password.matches('new-pw'))
+        self.assertEqual(str(old.cert_password), '***')
 
     def test_closed_browser_is_replaced(self):
         app = Mock()
@@ -1744,11 +1748,14 @@ class HeadlessRunnerTests(unittest.TestCase):
         people = runner.make_people([('가', '0000000000001', [2025]),
                                      ('나', '000000-0000002', [2025]),
                                      ('다', '000000-0000003', [2024, 2024])])
-        with patch.object(APP, 'WetaxBot', return_value=self.bot), \
+        from wetax.credentials import CertCredentials, wrap_secret
+        creds = CertCredentials(password=wrap_secret('synthetic-cert-pw'), cert_index=1, item_ref='cert', source='vault')
+        with patch.object(APP, 'resolve_cert_credentials', return_value=creds), \
+                patch.object(APP, 'WetaxBot', return_value=self.bot), \
                 patch.object(APP.threading, 'Thread'), \
                 patch.object(APP, 'make_delegate_excel_rows') as make_rows:
             make_rows.return_value = Mock()
-            result = runner.run(people, 'pw', 1)
+            result = runner.run(people)
         self.make_rows = make_rows
         return result
 

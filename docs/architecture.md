@@ -26,6 +26,8 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 | `wetax.captcha_browser` | 화면(메인+iframe)에서 CAPTCHA 찾기·캡처·입력·확인·오답 처리 | → wetax.captcha, Playwright 객체(인자로 받음) |
 | `wetax.captcha` | 이미지 bytes → 숫자 6자리 문자열 | → 2CAPTCHA/OCR 라이브러리 (모두 선택 설치) |
 | `wetax.batch` | 일괄 처리 명단 엑셀 읽기·검사 → 사람 목록 | → openpyxl(선택 설치, 읽기 전용) |
+| `wetax.credentials` | 공통 로그인 금고(`vault_link.py` → `jhvault`) 연결, 공동인증서·2CAPTCHA 이중 읽기, 잠금 연동, `Secret`·`SecretMasker` | → `vault_link` (`jhvault`, 선택) |
+| `wetax.headless` | AI 세션·CLI용 고정 진입점(`py -3.12 -m wetax.headless`) | → `wetax.credentials`, `wetax.batch`, 동적 `지방세_v<버전>.py` |
 | `wetax.python_launcher` | 인터프리터 버전 확인·재실행 | 없음 |
 | `wetax.ime` | Windows IME 조합창 글꼴 설정 | 없음 |
 

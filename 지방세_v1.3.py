@@ -40,6 +40,26 @@ reexec_if_needed(__file__)
 from wetax.captcha import warm_up_solver
 from wetax.batch import BatchListError, Person, make_template, read_batch_list
 from wetax.captcha_browser import solve_and_fill_captcha
+from wetax.credentials import (
+    CertAuthBlockedError,
+    CertCredentialError,
+    CertNotRegisteredError,
+    EXIT_AUTH_BLOCKED,
+    EXIT_ERROR,
+    EXIT_NEED_LOGIN,
+    EXIT_OK,
+    _validate_config_path,
+    ensure_cert_not_blocked,
+    get_cert_status,
+    is_cert_rejection_message,
+    launch_cert_card,
+    mask_text,
+    open_vault_or_none,
+    report_cert_login,
+    resolve_cert_credentials,
+    wrap_log_callback,
+    wrap_secret,
+)
 from wetax.ime import sync_composition_font
 from wetax.official_print import OfficialPrintError, PRINT_INIT_SCRIPT, render_pdf
 
@@ -49,13 +69,13 @@ BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False
 os.environ.setdefault("CAPTCHA_DEBUG_DIR", str(BASE_DIR / "logs"))
 TEMPLATE_XLSX = BASE_DIR / "위임자등록서식.xlsx"
 OUT_DIR = BASE_DIR / "output"
-CONFIG_PATH = BASE_DIR / "config.json"
+CONFIG_PATH = Path(os.environ["WETAX_CONFIG_PATH"]) if os.environ.get("WETAX_CONFIG_PATH") else (BASE_DIR / "config.json")
 USER_DATA_DIR = BASE_DIR / ".browser_profile"
 
 # 프로그램 버전. 동작이 바뀌는 변경을 main에 합칠 때 올리고(v1.0 → v1.1, 흐름이 크게 바뀌면 v2.0)
 # 같은 이름으로 git 태그를 단다. 창 제목과 실행 로그 첫 줄에 나온다.
 # 이 파일 이름도 같이 바꾼다(지방세_<APP_VERSION>.py, git mv). 다르면 테스트가 실패한다.
-APP_VERSION = "v1.2"
+APP_VERSION = "v1.3"
 
 WETAX_MAIN = "https://www.wetax.go.kr/main.do"
 WETAX_LOGIN = "https://www.wetax.go.kr/login.do"
@@ -104,16 +124,18 @@ def _unprotect(token: str) -> str:
 
 
 def load_config() -> dict:
-    if CONFIG_PATH.exists():
+    path = _validate_config_path(CONFIG_PATH)
+    if path.exists():
         try:
-            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            return json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             pass
     return {}
 
 
 def save_config(cfg: dict) -> None:
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = _validate_config_path(CONFIG_PATH)
+    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 # ----------------------------------------------------------------------------
@@ -229,11 +251,22 @@ class SelectionNotRetained(RuntimeError):
 
 
 class WetaxBot:
-    def __init__(self, log, cert_password: str, cert_index: int = 1, stop_event=None):
-        self.log = log
+    def __init__(
+        self,
+        log,
+        cert_password="",
+        cert_index: int = 1,
+        stop_event=None,
+        *,
+        cert_item_ref: str = "cert",
+        vault=None,
+    ):
+        self.log = wrap_log_callback(log)
         self.stop_event = stop_event
-        self.cert_password = cert_password
+        self._cert_password = wrap_secret(cert_password)
         self.cert_index = max(1, int(cert_index))
+        self.cert_item_ref = cert_item_ref
+        self._vault = vault
         self.pw = None
         self.ctx = None
         self._print_init_context = None
@@ -243,6 +276,19 @@ class WetaxBot:
         self.submitted_request_id = None
         self._last_search_year = None     # 조회 팝업에서 마지막으로 검색한 연도(표 갱신 판정용)
         self._diag_logged = set()         # 실제 화면 확인용 진단 로그를 한 번만 남기기 위한 표시
+        self._cert_dialog_hwnd = None
+        self._cert_dialog_pid = None
+        self._cert_pre_submit_hwnds: set[int] = set()
+        self._cert_pre_submit_texts: set[str] = set()
+
+    @property
+    def cert_password(self):
+        """비밀 원문을 노출하지 않는 불투명 Secret 핸들."""
+        return self._cert_password
+
+    @cert_password.setter
+    def cert_password(self, value):
+        self._cert_password = wrap_secret(value)
 
     # -- 공통 ---------------------------------------------------------------
     def start(self):
@@ -327,6 +373,147 @@ class WetaxBot:
             return False
 
     # -- 1단계 ---------------------------------------------------------------
+    def _report_cert_login(self, *, ok: bool, reason: str = "") -> None:
+        if self._vault is not None:
+            report_cert_login(
+                ok=ok,
+                reason=reason,
+                item_ref=self.cert_item_ref,
+                vault=self._vault,
+            )
+
+    def _reset_cert_dialog_baseline(self) -> None:
+        self._cert_dialog_hwnd = None
+        self._cert_dialog_pid = None
+        self._cert_pre_submit_hwnds = set()
+        self._cert_pre_submit_texts = set()
+
+    @staticmethod
+    def _get_window_pid(win32gui, hwnd: int) -> int | None:
+        """창 핸들의 소유 프로세스 ID(PID)를 조회한다. 확인할 수 없으면 None."""
+        getter = getattr(win32gui, "GetWindowThreadProcessId", None)
+        if callable(getter):
+            try:
+                res = getter(hwnd)
+                pid = res[1] if isinstance(res, tuple) and len(res) >= 2 else int(res)
+                return pid if pid > 0 else None
+            except Exception:
+                return None
+        try:
+            import win32process
+
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            return pid if pid > 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _collect_window_texts(win32gui, hwnd: int) -> list[str]:
+        """창 제목과 정적 텍스트(Static·RichEdit20W)만 수집한다(Edit 입력칸은 읽지 않음)."""
+        texts: list[str] = []
+        try:
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if title:
+                texts.append(title)
+        except Exception:
+            pass
+
+        def _enum_child(child_hwnd, _c):
+            try:
+                c_cls = win32gui.GetClassName(child_hwnd)
+                if c_cls in ("Static", "RichEdit20W"):
+                    t = (win32gui.GetWindowText(child_hwnd) or "").strip()
+                    if t:
+                        texts.append(t)
+            except Exception:
+                pass
+
+        try:
+            win32gui.EnumChildWindows(hwnd, _enum_child, None)
+        except Exception:
+            pass
+        return texts
+
+    def _capture_cert_dialog_baseline(self, win32gui, hwnd: int) -> None:
+        """[확인] 클릭 직전의 인증서 창 PID, 기존 창 목록, 기존 고정 안내 문구를 스냅샷으로 저장한다."""
+        pid = self._get_window_pid(win32gui, hwnd)
+        self._cert_dialog_hwnd = hwnd
+        self._cert_dialog_pid = pid
+        self._cert_pre_submit_texts = set(self._collect_window_texts(win32gui, hwnd))
+        pre_hwnds: set[int] = {hwnd}
+        if pid is not None:
+            def _enum_pre(top_hwnd, _):
+                try:
+                    if win32gui.IsWindowVisible(top_hwnd) and self._get_window_pid(win32gui, top_hwnd) == pid:
+                        pre_hwnds.add(top_hwnd)
+                except Exception:
+                    pass
+
+            try:
+                win32gui.EnumWindows(_enum_pre, None)
+            except Exception:
+                pass
+        self._cert_pre_submit_hwnds = pre_hwnds
+
+    def _find_cert_rejection_window(self) -> str | None:
+        """인증서 창과 같은 프로세스가 [확인] 클릭 이후 새로 띄운 알림창·추가 문구에서만 거절을 탐지한다.
+
+        무관한 프로세스(메모장 등)나 입력 전부터 있던 고정 안내 문구는 판별 대상에서 완전히 제외한다.
+        """
+        if self._cert_dialog_pid is None:
+            return None
+        try:
+            import win32gui
+        except ImportError:
+            return None
+
+        target_pid = self._cert_dialog_pid
+        cert_hwnd = self._cert_dialog_hwnd
+        pre_hwnds = self._cert_pre_submit_hwnds
+        pre_texts = self._cert_pre_submit_texts
+        found_msg: list[str] = []
+
+        def _enum_top(hwnd, _):
+            if found_msg:
+                return
+            try:
+                if not win32gui.IsWindowVisible(hwnd):
+                    return
+                if self._get_window_pid(win32gui, hwnd) != target_pid:
+                    return
+
+                if hwnd == cert_hwnd:
+                    # 인증서 창 자체는 [확인] 클릭 전 스냅샷에 없던 새로 추가된 글자만 검사한다.
+                    current_texts = self._collect_window_texts(win32gui, hwnd)
+                    added = [t for t in current_texts if t not in pre_texts]
+                    if not added:
+                        return
+                    candidate = " ".join(added)
+                elif hwnd not in pre_hwnds:
+                    # 같은 프로세스가 [확인] 클릭 이후 새로 띄운 알림창(#32770 등)만 검사한다.
+                    texts = self._collect_window_texts(win32gui, hwnd)
+                    if not texts:
+                        return
+                    candidate = " ".join(texts)
+                else:
+                    return
+
+                if is_cert_rejection_message(candidate):
+                    found_msg.append(mask_text(candidate[:160]))
+            except Exception:
+                pass
+
+        try:
+            win32gui.EnumWindows(_enum_top, None)
+        except Exception:
+            return None
+        return found_msg[0] if found_msg else None
+
+    def _detect_cert_rejection(self) -> str | None:
+        if is_cert_rejection_message(self.last_dialog):
+            return mask_text(str(self.last_dialog)[:160])
+        return self._find_cert_rejection_window()
+
     def login(self):
         page = self.page
         self.log("1단계: 위택스 접속")
@@ -339,12 +526,17 @@ class WetaxBot:
             self.log("이미 로그인되어 있습니다.")
             return
 
+        if self._vault is not None:
+            ensure_cert_not_blocked(self.cert_item_ref, vault=self._vault)
+
         page.goto(WETAX_LOGIN, wait_until="domcontentloaded")
         page.wait_for_timeout(500)
         self.close_popups()
         self.check_stop()
 
         # 공동인증서 버튼
+        self.last_dialog = None
+        self._reset_cert_dialog_baseline()
         self.log("공동인증서 로그인 선택")
         btn = page.locator("#btnCertLogin")
         if btn.count() == 0:
@@ -353,7 +545,8 @@ class WetaxBot:
 
         # 인증서 창("전자 서명 작성", 별도 Windows 창)에 비밀번호 입력
         self.log("인증서 창 대기")
-        if self._fill_cert_dialog():
+        auto_filled = self._fill_cert_dialog()
+        if auto_filled:
             self.log("인증서 비밀번호 입력 후 확인")
         else:
             self.log("인증서 창을 자동으로 처리하지 못했습니다. 직접 인증서 로그인을 완료해 주세요.")
@@ -361,11 +554,28 @@ class WetaxBot:
         # 로그인 완료 대기 (최대 3분)
         for _ in range(360):
             self.check_stop()
+            if auto_filled:
+                rejection = self._detect_cert_rejection()
+                if rejection:
+                    self._report_cert_login(ok=False, reason="auth_rejected")
+                    raise CertAuthBlockedError(
+                        self.cert_item_ref,
+                        detail=(
+                            f"인증서 비밀번호가 거절되었습니다({rejection}). "
+                            "잠금 방지를 위해 추가 시도를 중단합니다. "
+                            "로그인 금고에서 비밀번호를 바꿔 저장하거나, 비밀번호가 맞다면 카드 상단의 "
+                            "「그대로 한 번 더 시도 (잠금 해제)」를 눌러 주세요."
+                        ),
+                    )
             if self.is_logged_in():
                 self.log("로그인 완료")
+                if auto_filled:
+                    self._report_cert_login(ok=True, reason="login_ok")
                 self.close_popups()
                 return
             time.sleep(0.5)
+        if auto_filled:
+            self._report_cert_login(ok=False, reason="timeout")
         raise RuntimeError("로그인 완료를 확인하지 못했습니다.")
 
     def ensure_logged_in(self):
@@ -428,28 +638,33 @@ class WetaxBot:
             items[idx].select()
             self.log(f"인증서 {idx + 1}번째 선택")
 
-            # 3) 암호 입력 (WM_CHAR, 포커스 불필요)
+            # 3) 암호 입력 (WM_CHAR, 포커스 불필요 — Secret.use() 안에서만 평문 사용)
             edits = []
             win32gui.EnumChildWindows(
                 hwnd, lambda h, acc: acc.append(h) if win32gui.GetClassName(h) == "Edit" else None, edits)
             edit_hwnd = edits[0]
-            win32gui.SendMessage(edit_hwnd, win32con.WM_SETTEXT, 0, "")
-            for ch in self.cert_password:
-                win32gui.SendMessage(edit_hwnd, win32con.WM_CHAR, ord(ch), 0)
-            n = win32gui.SendMessage(edit_hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
-            if n != len(self.cert_password):
-                win32gui.SendMessage(edit_hwnd, win32con.WM_SETTEXT, 0, self.cert_password)
+
+            def _enter_password(raw_pw: str) -> bool:
+                win32gui.SendMessage(edit_hwnd, win32con.WM_SETTEXT, 0, "")
+                for ch in raw_pw:
+                    win32gui.SendMessage(edit_hwnd, win32con.WM_CHAR, ord(ch), 0)
                 n = win32gui.SendMessage(edit_hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
-            if n != len(self.cert_password):
+                if n != len(raw_pw):
+                    win32gui.SendMessage(edit_hwnd, win32con.WM_SETTEXT, 0, raw_pw)
+                    n = win32gui.SendMessage(edit_hwnd, win32con.WM_GETTEXTLENGTH, 0, 0)
+                return n == len(raw_pw)
+
+            if not self._cert_password.use(_enter_password):
                 self.log("암호 입력 길이가 맞지 않습니다. 직접 입력해 주세요.")
                 return False
 
-            # 4) 확인 (UIA Invoke)
+            # 4) 확인 (UIA Invoke) — 클릭 직전 창 스냅샷을 저장해 이후 새로 뜬 거절 알림만 감지한다.
+            self._capture_cert_dialog_baseline(win32gui, hwnd)
             ok = [c for c in kids if c.friendly_class_name() == "Button" and c.window_text() == "확인"][0]
             ok.invoke()
             return True
         except Exception as e:
-            self.log(f"인증서 창 처리 오류: {e}")
+            self.log(f"인증서 창 처리 오류: {mask_text(e)}")
             return False
 
     # -- 3단계 ---------------------------------------------------------------
@@ -1265,6 +1480,8 @@ class App(tk.Tk):
         self.minsize(1100, 620)
         self.resizable(True, True)
         self.cfg = load_config()
+        self._vault = open_vault_or_none()
+        self._using_vault_ui = self._vault is not None
         self._build()
 
     def _build(self):
@@ -1311,27 +1528,65 @@ class App(tk.Tk):
                  justify="center", validate="key", validatecommand=vcmd_y).pack(side="left", ipady=2)
         ttk.Label(yr_row, text="  (연도별로 각각 조회 후 항목을 선택해 발급)").pack(side="left")
 
-        ttk.Label(frm, text="공동인증서 비밀번호").grid(row=3, column=0, sticky="w", pady=4)
         self.pw_var = tk.StringVar()
-        ttk.Entry(frm, textvariable=self.pw_var, width=40, show="*").grid(row=3, column=1, sticky="w")
-
         self.save_pw_var = tk.BooleanVar(value=bool(self.cfg.get("cert_password")))
-        ttk.Checkbutton(frm, text="인증서 비밀번호 저장 (암호화하여 config.json 에 저장)",
-                        variable=self.save_pw_var).grid(row=4, column=1, sticky="w", pady=2)
-
-        ttk.Label(frm, text="인증서 순번").grid(row=5, column=0, sticky="w", pady=4)
         self.cert_idx_var = tk.StringVar(value=str(self.cfg.get("cert_index", 1)))
-        idx_row = ttk.Frame(frm)
-        idx_row.grid(row=5, column=1, sticky="w")
-        ttk.Spinbox(idx_row, from_=1, to=20, width=5, textvariable=self.cert_idx_var).pack(side="left")
-        ttk.Label(idx_row, text="  (인증서 창 목록에서 위에서 몇 번째인지, 기본 1)").pack(side="left")
+        self.cert_status_var = tk.StringVar()
+        self.cert_status_label = None
+        self.cert_vault_btn = None
 
-        if self.cfg.get("cert_password"):
-            try:
-                self.pw_var.set(_unprotect(self.cfg["cert_password"]))
-            except Exception:
-                pass
-            self._migrate_legacy_password()
+        if self._using_vault_ui:
+            # 공통 로그인 금고 연결 모드: 화면에 비밀번호 입력칸을 두지 않고 상태 카드 + 별도 금고 팝업으로 연결한다.
+            card = ttk.LabelFrame(frm, text="공동인증서 (공통 로그인 금고)", padding=(10, 8))
+            card.grid(row=3, column=0, columnspan=2, rowspan=3, sticky="ew", pady=(6, 4))
+            self.cert_status_label = tk.Label(
+                card,
+                textvariable=self.cert_status_var,
+                anchor="w",
+                justify="left",
+                font=self.ui_font,
+                wraplength=460,
+            )
+            self.cert_status_label.pack(fill="x", anchor="w", pady=(0, 6))
+            card_btns = ttk.Frame(card)
+            card_btns.pack(fill="x", anchor="w")
+            self.cert_vault_btn = ttk.Button(
+                card_btns,
+                text="공동인증서 금고 설정",
+                command=self.on_open_cert_vault,
+            )
+            self.cert_vault_btn.pack(side="left")
+            ttk.Button(
+                card_btns,
+                text="상태 새로고침",
+                command=self._refresh_cert_status,
+            ).pack(side="left", padx=(6, 0))
+            ttk.Label(
+                card,
+                text="비밀번호는 금고 창에서만 입력·암호화되며, 이 화면과 로그·AI에는 노출되지 않습니다.",
+            ).pack(anchor="w", pady=(6, 0))
+            self._cleanup_legacy_plain_config()
+            self._refresh_cert_status()
+        else:
+            # 공통 로그인 금고 미설치·비활성화 환경 폴백: 기존 입력칸 유지
+            ttk.Label(frm, text="공동인증서 비밀번호").grid(row=3, column=0, sticky="w", pady=4)
+            ttk.Entry(frm, textvariable=self.pw_var, width=40, show="*").grid(row=3, column=1, sticky="w")
+
+            ttk.Checkbutton(frm, text="인증서 비밀번호 저장 (암호화하여 config.json 에 저장)",
+                            variable=self.save_pw_var).grid(row=4, column=1, sticky="w", pady=2)
+
+            ttk.Label(frm, text="인증서 순번").grid(row=5, column=0, sticky="w", pady=4)
+            idx_row = ttk.Frame(frm)
+            idx_row.grid(row=5, column=1, sticky="w")
+            ttk.Spinbox(idx_row, from_=1, to=20, width=5, textvariable=self.cert_idx_var).pack(side="left")
+            ttk.Label(idx_row, text="  (인증서 창 목록에서 위에서 몇 번째인지, 기본 1)").pack(side="left")
+
+            if self.cfg.get("cert_password"):
+                try:
+                    self.pw_var.set(_unprotect(self.cfg["cert_password"]))
+                except Exception:
+                    pass
+                self._migrate_legacy_password()
 
         step_row = ttk.Frame(frm)
         step_row.grid(row=6, column=1, sticky="w", pady=2)
@@ -1378,6 +1633,20 @@ class App(tk.Tk):
             "과세내역을 조회하면 이곳에 연도별 발급 항목이 표시됩니다."
         )
 
+    def _cleanup_legacy_plain_config(self):
+        """금고 연결 모드에서도 예전 평문/b64 형식의 config.json 비밀번호는 화면에 채우지 않고 DPAPI로 정리한다."""
+        token = self.cfg.get("cert_password", "")
+        if not token or token.startswith("dpapi:"):
+            return
+        try:
+            raw = _unprotect(token)
+            if not raw:
+                raise ValueError("empty")
+            self.cfg["cert_password"] = _protect(raw)
+        except Exception:
+            self.cfg.pop("cert_password", None)
+        save_config(self.cfg)
+
     def _migrate_legacy_password(self):
         """예전 버전이 평문에 가깝게(b64:/접두사 없음) 저장한 비밀번호를 없앤다.
         DPAPI로 다시 암호화할 수 있으면 바꿔 쓰고, 안 되면 저장값을 지운다."""
@@ -1393,6 +1662,98 @@ class App(tk.Tk):
             self.cfg.pop("cert_password", None)
             self.save_pw_var.set(False)
         save_config(self.cfg)
+
+    def _refresh_cert_status(self):
+        """복호화 없이 공통 로그인 금고의 공동인증서(cert) 등록·잠금 상태를 표시한다."""
+        status = get_cert_status("cert", config_loader=lambda: self.cfg, vault=getattr(self, "_vault", None))
+        if status["corrupted"]:
+            text = "⚠ 금고 파일 손상 — [공동인증서 금고 설정]에서 다시 저장해 주세요."
+            color = "#b91c1c"
+        elif status["auth_blocked"]:
+            text = (
+                "⚠ 비밀번호 거절로 잠금 방지 중(AUTH_BLOCKED) — [공동인증서 금고 설정]에서 "
+                "비밀번호를 바꿔 저장하거나, 맞다면 「그대로 한 번 더 시도 (잠금 해제)」를 누르세요."
+            )
+            color = "#b91c1c"
+        elif status["registered"]:
+            hint = f"  {status['display_hint']}" if status["display_hint"] else ""
+            saved = f" · 변경 {status['saved_at'][:10]}" if status["saved_at"] else ""
+            text = f"● 금고 등록됨{hint}{saved}"
+            color = "#15803d"
+        elif status["legacy_config_present"]:
+            text = (
+                f"◐ 기존 config.json 사용 중 (순번 {status['legacy_cert_index']}) — "
+                "[공동인증서 금고 설정]으로 등록하면 전자신고와 함께 관리됩니다."
+            )
+            color = "#b45309"
+        else:
+            text = "○ 미등록 — [공동인증서 금고 설정] 버튼을 눌러 공동인증서를 등록하세요."
+            color = "#475569"
+        self.cert_status_var.set(text)
+        if getattr(self, "cert_status_label", None) is not None:
+            self.cert_status_label.configure(foreground=color)
+        return status
+
+    def on_open_cert_vault(self):
+        """별도 프로세스로 공통 로그인 금고의 공동인증서(cert) 카드 팝업을 비동기 실행한다."""
+        if getattr(self, "_cert_card_opening", False) is True:
+            return
+        self._cert_card_opening = True
+        btn = getattr(self, "cert_vault_btn", None)
+        if btn is not None:
+            btn.configure(state="disabled")
+        vault = getattr(self, "_vault", None)
+
+        def _finish(changed, error):
+            self._cert_card_opening = False
+            if btn is not None:
+                try:
+                    btn.configure(state="normal")
+                except Exception:
+                    pass
+            if error is not None:
+                messagebox.showerror("공동인증서 금고 설정", mask_text(str(error)))
+                return
+            self._refresh_cert_status()
+            if changed:
+                self.log("공동인증서 금고 설정이 갱신되었습니다.")
+
+        def _worker():
+            try:
+                changed = launch_cert_card("cert", vault=vault)
+                error = None
+            except Exception as exc:
+                changed = False
+                error = exc
+            self.after(0, lambda c=changed, e=error: _finish(c, e))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _resolve_gui_credentials(self):
+        """금고 모드에서 실행 직전 공동인증서 자격 증명을 이중 읽기로 꺼낸다."""
+        try:
+            return resolve_cert_credentials(
+                "cert",
+                config_loader=lambda: self.cfg,
+                unprotect_fn=_unprotect,
+                vault=getattr(self, "_vault", None),
+            )
+        except CertAuthBlockedError as exc:
+            self._refresh_cert_status()
+            messagebox.showwarning("인증서 잠금 방지", str(exc))
+            return None
+        except CertNotRegisteredError:
+            self._refresh_cert_status()
+            messagebox.showwarning(
+                "공동인증서 미등록",
+                "로그인 금고에 공동인증서가 등록되어 있지 않습니다.\n"
+                "[공동인증서 금고 설정] 버튼을 눌러 먼저 등록해 주세요.",
+            )
+            return None
+        except CertCredentialError as exc:
+            self._refresh_cert_status()
+            messagebox.showerror("로그인 금고 오류", str(exc))
+            return None
 
     def _sync_name_ime(self, event=None):
         sync_composition_font(self.name_entry, self.ui_font)
@@ -1457,10 +1818,11 @@ class App(tk.Tk):
             return "break"
 
     def log(self, msg: str):
+        safe_msg = mask_text(str(msg))
         ts = datetime.now().strftime("%H:%M:%S")
         def _append():
             self.log_box.configure(state="normal")
-            self.log_box.insert("end", f"[{ts}] {msg}\n")
+            self.log_box.insert("end", f"[{ts}] {safe_msg}\n")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
         self.after(0, _append)
@@ -1468,17 +1830,21 @@ class App(tk.Tk):
     def on_run(self):
         name = self.name_var.get().strip()
         rrn = self.rrn1_var.get().strip() + self.rrn2_var.get().strip()
-        pw = self.pw_var.get()
-        if not name or not rrn or not pw:
-            messagebox.showwarning("입력 확인", "이름, 주민등록번호, 인증서 비밀번호를 모두 입력하세요.")
-            return
+        use_vault = getattr(self, "_using_vault_ui", False) is True
+        if use_vault:
+            if not name or not rrn:
+                messagebox.showwarning("입력 확인", "이름과 주민등록번호를 모두 입력하세요.")
+                return
+        else:
+            pw = self.pw_var.get()
+            if not name or not rrn or not pw:
+                messagebox.showwarning("입력 확인", "이름, 주민등록번호, 인증서 비밀번호를 모두 입력하세요.")
+                return
         try:
             rrn = normalize_rrn(rrn)
         except ValueError as e:
             messagebox.showwarning("입력 확인", str(e))
             return
-
-        cert_index = self._cert_index()
 
         try:
             y1, y2 = int(self.year1_var.get()), int(self.year2_var.get())
@@ -1493,7 +1859,16 @@ class App(tk.Tk):
         self.years = list(range(y1, y2 + 1))
         self.cfg["year1"], self.cfg["year2"] = y1, y2
 
-        self._store_settings(pw, cert_index)
+        if use_vault:
+            creds = self._resolve_gui_credentials()
+            if creds is None:
+                return
+            save_config(self.cfg)
+            pw = creds.password
+            cert_index = creds.cert_index
+        else:
+            cert_index = self._cert_index()
+            self._store_settings(pw, cert_index)
         # 단계 체크 값은 메인 스레드에서 읽어 넘긴다(브라우저 스레드는 Tk 변수를 만지지 않는다).
         self._start_job(self._worker, (name, rrn, pw, cert_index,
                                        self.do_delegate_var.get(), self.do_issue_var.get()))
@@ -1516,10 +1891,18 @@ class App(tk.Tk):
             self._browser_thread.start()
 
     def on_run_batch(self):
-        pw = self.pw_var.get()
-        if not pw:
-            messagebox.showwarning("입력 확인", "공동인증서 비밀번호를 입력하세요.")
-            return
+        use_vault = getattr(self, "_using_vault_ui", False) is True
+        if use_vault:
+            creds = self._resolve_gui_credentials()
+            if creds is None:
+                return
+            pw = creds.password
+            cert_index = creds.cert_index
+        else:
+            pw = self.pw_var.get()
+            if not pw:
+                messagebox.showwarning("입력 확인", "공동인증서 비밀번호를 입력하세요.")
+                return
         path = filedialog.askopenfilename(
             parent=self, title="일괄 처리 명단 선택",
             filetypes=[("Excel 명단", "*.xlsx"), ("모든 파일", "*.*")])
@@ -1545,8 +1928,9 @@ class App(tk.Tk):
                 "발급은 명단의 연도에 조회되는 과세내역 전부를 신청합니다.\n\n"
                 "모두 성공하면 명단 파일은 자동으로 삭제됩니다. 진행할까요?", parent=self):
             return
-        cert_index = self._cert_index()
-        self._store_settings(pw, cert_index)
+        if not use_vault:
+            cert_index = self._cert_index()
+            self._store_settings(pw, cert_index)
         self._start_job(self._batch_worker, (people, Path(path), pw, cert_index,
                                              self.do_delegate_var.get(), self.do_issue_var.get()))
 
@@ -1789,13 +2173,23 @@ class App(tk.Tk):
 
     def _ensure_bot(self, pw, cert_index):
         """이전 실행의 브라우저가 살아 있으면 그대로 쓰고, 아니면 새로 연다."""
+        secret_pw = wrap_secret(pw)
+        active_vault = getattr(self, "_vault", None) if getattr(self, "_using_vault_ui", False) is True else None
         if self.bot and self.bot.is_alive():
             self.log("열려 있는 브라우저를 이어서 사용합니다.")
-            self.bot.cert_password = pw
+            self.bot.cert_password = secret_pw
             self.bot.cert_index = max(1, int(cert_index))
+            if active_vault is not None:
+                self.bot._vault = active_vault
             return self.bot
         self._close_bot()
-        self.bot = WetaxBot(self.log, pw, cert_index, self.stop_event)
+        self.bot = WetaxBot(
+            self.log,
+            secret_pw,
+            cert_index,
+            self.stop_event,
+            vault=active_vault,
+        )
         self.bot.start()
         return self.bot
 
@@ -1835,7 +2229,9 @@ class App(tk.Tk):
         except StopRequested:
             self.log("중지되었습니다. 브라우저는 열어 둡니다.")
         except Exception as e:
-            error_message = str(e)
+            if isinstance(e, CertAuthBlockedError) and getattr(self, "_using_vault_ui", False) is True:
+                self.after(0, self._refresh_cert_status)
+            error_message = mask_text(str(e))
             if pdfs:
                 # 연도별 신청 도중 멈췄으면 이미 발급된 연도를 알려 중복 재신청을 막는다.
                 error_message += "\n\n이미 발급·저장된 PDF:\n" + "\n".join(str(p) for p in pdfs)
@@ -1905,8 +2301,13 @@ class App(tk.Tk):
                 self._print_next(bot, people, pending, issue)
         except StopRequested:
             stopped = True
+        except CertAuthBlockedError as e:
+            if getattr(self, "_using_vault_ui", False) is True:
+                self.after(0, self._refresh_cert_status)
+            self.log(mask_text(str(e)))
+            fatal = e.protocol_line
         except Exception as e:
-            fatal = str(e)
+            fatal = mask_text(str(e))
         finally:
             self._settle_issue_results(people, results, issue, pending)
             self._finish_batch(people, source, results, stopped, fatal)
@@ -2147,9 +2548,12 @@ class HeadlessRunner:
     _print_next = App._print_next
     _settle_issue_results = App._settle_issue_results
 
-    def __init__(self, log, select=None):
-        self.log = log
+    def __init__(self, log, select=None, *, vault=None):
+        self.log = wrap_log_callback(log)
         self.select = select
+        self._vault = vault
+        self._active_vault = vault
+        self._cert_item_ref = "cert"
         self.stop_event = threading.Event()
         self.bot = None
         self.pdfs = {}        # 이름 -> 이번 실행에서 저장한 PDF 경로들(낸 순서)
@@ -2161,26 +2565,61 @@ class HeadlessRunner:
         return [Person(i, str(name).strip(), normalize_rrn(str(rrn)), sorted({int(y) for y in years}))
                 for i, (name, rrn, years) in enumerate(rows, start=1)]
 
-    def run(self, people, pw, cert_index=1, do_delegate=True, do_issue=True):
-        """people를 처리하고 결과를 돌려준다. 끝나면 브라우저를 닫는다.
+    def run(self, people, *legacy_args, cert="default", do_delegate=True, do_issue=True, **legacy_kwargs):
+        """people를 처리하고 결과를 돌려준다. 비밀번호는 인자로 받지 않고 내부에서 금고(→config.json 예비)로 읽는다.
+
         반환: {"results": [(번호, 이름, 상태, 설명), ...], "pdfs": {이름: [경로, ...]},
-               "stopped": bool, "fatal": 오류 문구 또는 None}
+               "stopped": bool, "fatal": 오류 문구 또는 None, "exit_code": int}
         상태는 완료 / 발급 없음 / 신청 완료·출력 확인 필요 / 실패 / 중지 / 미처리.
+        미등록이면 fatal="NEED_LOGIN cert"(exit_code=3), 잠김이면 fatal="AUTH_BLOCKED cert"(exit_code=4).
         출력 확인이 필요하거나 출력 전에 중지된 신청은 위택스 신청내역에서 같은 신청번호로 확인·출력한다."""
+        forbidden_kw = {"pw", "password", "cert_password"}
+        if legacy_args or (forbidden_kw & set(legacy_kwargs)):
+            raise TypeError(
+                "인증서 비밀번호는 인자로 받지 않습니다. "
+                "로그인 금고(`py -3.12 -m jhvault card cert`)에 등록하세요."
+            )
+        if legacy_kwargs:
+            unknown = ", ".join(sorted(legacy_kwargs))
+            raise TypeError(f"HeadlessRunner.run()에 알 수 없는 인자가 전달되었습니다: {unknown}")
+
+        people_list = list(people)
+        active_vault = self._vault if self._vault is not None else open_vault_or_none()
+        self._active_vault = active_vault
         try:
-            self._batch_worker(list(people), None, pw, cert_index, do_delegate, do_issue)
+            creds = resolve_cert_credentials(
+                cert=cert,
+                config_loader=load_config,
+                unprotect_fn=_unprotect,
+                vault=active_vault,
+            )
+        except CertCredentialError as exc:
+            self.log(str(exc))
+            self._finish_batch(people_list, None, {}, False, exc.protocol_line)
+            return self.result
+
+        self._cert_item_ref = creds.item_ref
+        try:
+            self._batch_worker(people_list, None, creds.password, creds.cert_index, do_delegate, do_issue)
         finally:
             if self.bot is not None:
                 try:
                     self.bot.close()
                 except Exception as exc:
-                    self.log(f"브라우저 닫기 실패: {exc}")
+                    self.log(f"브라우저 닫기 실패: {mask_text(exc)}")
         return self.result
 
     # -- App 대신 쓰는 화면 없는 도우미 -------------------------------------
     def _ensure_bot(self, pw, cert_index):
         if self.bot is None:
-            self.bot = WetaxBot(self.log, pw, cert_index, self.stop_event)
+            self.bot = WetaxBot(
+                self.log,
+                wrap_secret(pw),
+                cert_index,
+                self.stop_event,
+                cert_item_ref=self._cert_item_ref,
+                vault=self._active_vault,
+            )
             self.bot.start()
         return _RunnerBot(self.bot, self)
 
@@ -2198,10 +2637,25 @@ class HeadlessRunner:
         rows = []
         for i, person in enumerate(people):
             status, detail = results.get(i, ("미처리", ""))
-            rows.append((person.row, person.name, status, detail))
-            self.log(f"{person.row}번 {person.name}: {status}" + (f" - {detail}" if detail else ""))
-        self.result = {"results": rows, "pdfs": {k: list(v) for k, v in self.pdfs.items()},
-                       "stopped": stopped, "fatal": fatal}
+            safe_detail = mask_text(detail) if detail else ""
+            rows.append((person.row, person.name, status, safe_detail))
+            self.log(f"{person.row}번 {person.name}: {status}" + (f" - {safe_detail}" if safe_detail else ""))
+        safe_fatal = mask_text(fatal) if fatal else None
+        if safe_fatal and safe_fatal.startswith("NEED_LOGIN "):
+            exit_code = EXIT_NEED_LOGIN
+        elif safe_fatal and safe_fatal.startswith("AUTH_BLOCKED "):
+            exit_code = EXIT_AUTH_BLOCKED
+        elif safe_fatal is not None:
+            exit_code = EXIT_ERROR
+        else:
+            exit_code = EXIT_OK
+        self.result = {
+            "results": rows,
+            "pdfs": {k: list(v) for k, v in self.pdfs.items()},
+            "stopped": stopped,
+            "fatal": safe_fatal,
+            "exit_code": exit_code,
+        }
 
     def _reset_buttons(self):
         pass

@@ -16,11 +16,11 @@
 - 테스트는 오프라인이다. 위택스·2CAPTCHA에 접속하는 테스트, 실제 고객 이름·주민번호가 들어간 테스트는 금지.
 - 브라우저 동작 테스트는 Playwright로 로컬 HTML(`page.set_content`)을 띄워 위택스 마크업을 흉내 낸다. 위택스 실측 마크업이 바뀌면 흉내 HTML도 같이 바꾼다.
 - `tests/fixtures/wetax_captcha/*.png`는 파일 이름이 정답이다. 새 캡처를 넣을 때 이름을 정답 6자리로 짓는다.
-- 저장소 루트의 `.py` 파일은 앱 본체 `지방세_v<버전>.py` 하나여야 한다. 테스트가 루트의 첫 `*.py`를 앱으로 불러온다.
+- 저장소 루트의 `.py` 파일은 앱 본체 `지방세_v<버전>.py`와 공통 로그인 금고 연결 파일 `vault_link.py` 둘뿐이어야 한다. 테스트는 루트의 `지방세_v*.py`를 앱으로 불러오며, `vault_link.py`는 원본 저장소와 바이트 단위로 일치해야 한다.
 
 ## 모듈 경계
 
-- `wetax/`는 앱 본체(`지방세_v<버전>.py`)를 import하지 않는다.
+- `wetax/` 핵심 모듈(`batch`, `captcha`, `captcha_browser`, `credentials`, `ime`, `official_print`, `python_launcher`)은 앱 본체(`지방세_v<버전>.py`)를 import하지 않는다. 고정 진입점 `wetax/headless.py`만 실행 시점에 동적으로 `지방세_v*.py`를 불러 `HeadlessRunner`를 연결한다.
 - `wetax/batch.py`는 명단을 읽고 검사하고, 빈 양식을 새로 만드는 것만 한다. 브라우저·GUI·파일 삭제를 하지 않는다. 사용자가 채운 명단 파일을 저장(쓰기)하는 코드는 금지 — 쓰기는 `make_template`의 새 빈 양식뿐이다.
 - 빈 양식에 예시 데이터 행을 넣지 않는다. 예시 행을 지우지 않고 실행하면 그 행이 실제 처리 대상이 된다.
 - openpyxl은 사용자 명단을 **읽는** 데만 쓴다. 위택스에 올리는 서식은 openpyxl로 만들지 않는다.

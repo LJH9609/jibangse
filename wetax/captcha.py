@@ -37,6 +37,12 @@ import time
 from io import BytesIO
 from typing import List, Optional
 
+from wetax.credentials import (
+    mask_text,
+    resolve_twocaptcha_api_key,
+    wrap_secret,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -220,11 +226,18 @@ class CaptchaMethod:
 
 
 class TwoCaptchaMethod(CaptchaMethod):
-    """2CAPTCHA API 기반 풀이."""
+    """2CAPTCHA API 기반 풀이.
 
-    def __init__(self, api_key: Optional[str] = None, timeout: int = 20, retry: int = 3):
+    API 키는 공통 로그인 금고(``twocaptcha``)에서 먼저 읽고,
+    없을 때만 환경변수 ``TWOCAPTCHA_API_KEY``를 예비로 사용한다.
+    """
+
+    def __init__(self, api_key: Optional[str] = None, timeout: int = 20, retry: int = 3, *, vault=None):
         super().__init__(timeout, retry)
-        self.api_key = api_key or os.getenv("TWOCAPTCHA_API_KEY", "")
+        if api_key is not None:
+            self._api_key_secret = wrap_secret(api_key) if api_key else None
+        else:
+            self._api_key_secret = resolve_twocaptcha_api_key(vault=vault)
         self.base_url = "https://2captcha.com"
         try:
             import requests
@@ -232,8 +245,13 @@ class TwoCaptchaMethod(CaptchaMethod):
         except ImportError:
             self.requests = None
 
+    @property
+    def api_key(self):
+        """비밀 원문을 노출하지 않는 불투명 Secret 핸들(미설정이면 None)."""
+        return self._api_key_secret
+
     def is_available(self) -> bool:
-        return bool(self.api_key and self.requests)
+        return bool(self._api_key_secret and self.requests)
 
     def solve(self, image_data: bytes, check_stop=None) -> Optional[str]:
         check_stop = check_stop or (lambda: None)
@@ -255,25 +273,31 @@ class TwoCaptchaMethod(CaptchaMethod):
             extra["min_len"] = length
             extra["max_len"] = length
 
+        encoded_image = base64.b64encode(image_data).decode()
+        key_secret = self._api_key_secret
+        assert key_secret is not None
+
         for attempt in range(self.retry):
             check_stop()
             try:
-                upload_response = self.requests.post(
-                    f"{self.base_url}/api/upload",
-                    data={
-                        "apikey": self.api_key,
-                        "method": "base64",
-                        "base64": base64.b64encode(image_data).decode(),
-                        "json": 1,
-                        **extra,
-                    },
-                    timeout=10,
+                upload_response = key_secret.use(
+                    lambda raw_key: self.requests.post(
+                        f"{self.base_url}/api/upload",
+                        data={
+                            "apikey": raw_key,
+                            "method": "base64",
+                            "base64": encoded_image,
+                            "json": 1,
+                            **extra,
+                        },
+                        timeout=10,
+                    )
                 )
                 upload_response.raise_for_status()
                 result = upload_response.json()
 
                 if result.get("status") != 0:
-                    logger.error(f"2CAPTCHA 업로드 실패: {result}")
+                    logger.error(f"2CAPTCHA 업로드 실패: {mask_text(result)}")
                     continue
 
                 captcha_id = result["captcha"]
@@ -283,15 +307,17 @@ class TwoCaptchaMethod(CaptchaMethod):
                 while time.time() < deadline:
                     _sleep(3, check_stop)  # 2CAPTCHA 권장: 3초 후 폴링
 
-                    poll_response = self.requests.get(
-                        f"{self.base_url}/api/res",
-                        params={
-                            "apikey": self.api_key,
-                            "action": "get",
-                            "captcha": captcha_id,
-                            "json": 1,
-                        },
-                        timeout=10,
+                    poll_response = key_secret.use(
+                        lambda raw_key: self.requests.get(
+                            f"{self.base_url}/api/res",
+                            params={
+                                "apikey": raw_key,
+                                "action": "get",
+                                "captcha": captcha_id,
+                                "json": 1,
+                            },
+                            timeout=10,
+                        )
                     )
                     poll_response.raise_for_status()
                     poll_result = poll_response.json()
@@ -314,7 +340,7 @@ class TwoCaptchaMethod(CaptchaMethod):
                 logger.warning(f"2CAPTCHA 풀이 타임아웃 (시도 {attempt + 1}/{self.retry})")
 
             except Exception as e:
-                logger.error(f"2CAPTCHA 오류: {e}")
+                logger.error(f"2CAPTCHA 오류: {mask_text(e)}")
 
         return None
 

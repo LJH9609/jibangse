@@ -32,12 +32,17 @@ py -3.12 -m pip install pytest openpyxl
 
 PaddleOCR은 첫 풀이 때 모델을 내려받느라 1~2분 걸린다. 이후엔 캐시를 쓴다.
 
-2CAPTCHA를 쓰려면(유료, 어떤 Python 버전에서도 동작):
+2CAPTCHA를 쓰려면(유료, 어떤 Python 버전에서도 동작) 공통 로그인 금고의 `twocaptcha` 카드에 API 키를 등록한다(`py -3.12 -m jhvault card twocaptcha`). 금고에 없을 때만 환경변수 `TWOCAPTCHA_API_KEY`를 예비로 사용한다:
 
 ```powershell
 py -3.12 -m pip install requests
-[Environment]::SetEnvironmentVariable("TWOCAPTCHA_API_KEY", "발급받은_키", "User")
-# 사용자 환경변수는 새로 연 터미널/탐색기부터 적용된다
+py -3.12 -m jhvault card twocaptcha
+```
+
+공동인증서는 공통 로그인 금고의 `cert` 카드(전자신고·지방세 공용)에 등록한다. 앱 화면의 **[공동인증서 금고 설정]** 버튼이나 터미널 명령으로 등록할 수 있다:
+
+```powershell
+py -3.12 -m jhvault card cert
 ```
 
 ## 실행
@@ -45,6 +50,13 @@ py -3.12 -m pip install requests
 ```powershell
 $app = (Get-ChildItem 지방세_v*.py).FullName
 py -3.12 $app   # python으로 띄우거나 더블클릭해도 3.12로 다시 뜬다
+```
+
+화면 없는 무인 일괄 실행(AI 세션·명단 엑셀, 비밀번호 인자 없음):
+
+```powershell
+py -3.12 -m wetax.headless status
+py -3.12 -m wetax.headless run --excel <명단.xlsx> [--tax-filter 재산세]
 ```
 
 EXE로 만들어 쓰지 않는다. 코드에 EXE 실행 시 경로 처리가 남아 있지만 현재 배포 방식은 스크립트 직접 실행이다.
@@ -67,7 +79,9 @@ py -3.12 -m pytest tests/test_captcha.py -q   # 로컬 OCR 설치 확인
 
 | 이름 | 기본 | 의미 |
 |---|---|---|
-| `TWOCAPTCHA_API_KEY` | 없음 | 있으면 2CAPTCHA를 첫 순서로 쓴다 |
+| `TWOCAPTCHA_API_KEY` | 없음 | 공통 로그인 금고 `twocaptcha` 항목이 없을 때만 예비로 사용하는 2CAPTCHA API 키 |
+| `JHVAULT_DIR` | `%LOCALAPPDATA%\JHLoginVault` | 공통 로그인 금고 폴더 경로 재지정(시험·격리용) |
+| `JHVAULT_DISABLE` | 없음 | `1`이면 금고를 건너뛰고 기존 `config.json`·입력칸 폴백만 사용 |
 | `CAPTCHA_METHOD` | `auto` | `twocaptcha` / `paddleocr` / `ddddocr` / `auto`(2CAPTCHA→PaddleOCR→ddddocr) |
 | `CAPTCHA_TIMEOUT` | `20` | 2CAPTCHA 한 건 풀이 대기(초) |
 | `CAPTCHA_RETRY` | `3` | 2CAPTCHA 업로드 재시도 |

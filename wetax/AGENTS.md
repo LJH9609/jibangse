@@ -5,6 +5,8 @@
 - `captcha.py`: CAPTCHA 이미지 bytes → 정답 문자열. 전처리(흰 배경 합성, 유채색 선 제거, 확대), 풀이 수단(2CAPTCHA, PaddleOCR, ddddocr), 정답 형식 검사, 프로그램 전체 공유 풀이기(`get_solver`).
 - `captcha_browser.py`: Playwright page를 받아 화면(메인+모든 iframe)에서 CAPTCHA를 찾고, 캡처·입력·[확인]·오답 알림 닫기·새로고침을 반복하는 `solve_and_fill_captcha`.
 - `batch.py`: 일괄 처리 명단 엑셀(A 이름, B 주민번호, C 시작연도, D 끝연도)을 읽어 모든 행을 검사하고 `Person(row, name, rrn, years)` 목록을 돌려준다. 틀린 행이 하나라도 있으면 `BatchListError(errors=[행별 사유])`. `make_template(path)`는 빈 명단 양식(머리글, 텍스트 형식 주민번호 칸, 연도 입력 제한, `작성 방법` 시트)을 새로 만든다.
+- `credentials.py`: 공통 로그인 금고(`vault_link.py` → `jhvault`) 연결, 공동인증서(`cert`)·2CAPTCHA(`twocaptcha`) 이중 읽기, 잠금(`AUTH_BLOCKED`·`auth_rejected`) 연동, 불투명 `Secret` 및 `SecretMasker` 마스킹.
+- `headless.py`: AI 세션·CLI용 고정 진입점(`py -3.12 -m wetax.headless status|run`, `run_headless`). 비밀번호 인자를 일절 받지 않으며 실행 시점에 `지방세_v*.py`의 `HeadlessRunner`를 동적으로 불러 연결한다.
 - `python_launcher.py`: 3.12가 아니면 3.12로 다시 실행.
 - `ime.py`: Tk 위젯의 Windows IME 조합 글꼴 맞추기.
 
@@ -13,7 +15,7 @@
 - 위택스 로그인·위임자 등록·조회·발급·PDF 추출 — 앱(`지방세_v<버전>.py`의 `WetaxBot`) 몫이다. 이 패키지에 위택스 업무 URL이나 발급 화면 선택자를 넣지 않는다.
 - 브라우저 띄우기·닫기, 스레드 관리, GUI 메시지 창.
 - 사람 입력 폴백 — `solve_and_fill_captcha`가 `False`를 돌려주면 호출자가 사람에게 요청한다.
-- `지방세_v<버전>.py` import 금지.
+- `지방세_v<버전>.py` import 금지(고정 진입점 `wetax/headless.py`의 실행 시점 동적 로더만 예외).
 
 ## 지켜야 할 것
 

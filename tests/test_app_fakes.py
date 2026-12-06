@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-SOURCE = next(Path(__file__).resolve().parents[1].glob('*.py'))
+SOURCE = next(Path(__file__).resolve().parents[1].glob('지방세_v*.py'))
 SPEC = importlib.util.spec_from_file_location('wetax_app_fakes', SOURCE)
 APP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(APP)

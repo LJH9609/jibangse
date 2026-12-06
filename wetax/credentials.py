@@ -52,14 +52,41 @@ _KV_SECRET_PATTERN = re.compile(
     r"""["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,&;}\]]+)"""
 )
 
-# 위택스/공동인증서 창 비밀번호 거절 명확 문구 판별 패턴
-# ("비밀번호를 입력하세요" 같은 일반 안내 문구는 제외하고 거절·불일치·오류 문구만 잡는다)
-_CERT_REJECTION_PATTERN = re.compile(
-    r"(?:(?:비밀번호|암호|패스워드|password)[^\n]{0,24}"
-    r"(?:틀렸|틀립|틀리|일치하지|불일치|올바르지|잘못|오류|거절|실패|초과|5회|맞지\s*않)|"
-    r"(?:틀린|잘못된|올바르지\s*않은)\s*(?:인증서\s*)?(?:비밀번호|암호|패스워드))",
-    re.IGNORECASE,
+# 위택스/공동인증서 창 비밀번호 거절 명확 문구 목록
+# (전자신고 wetax/login.py의 _CERT_REJECTED_PATTERNS와 일관되게 유지하고,
+# "5회"·"초과"·"오류" 단독 안내 문구로 인한 오탐을 배제한다)
+_CERT_REJECTED_PHRASES: tuple[str, ...] = (
+    "비밀번호가 틀",
+    "비밀번호가 일치하지",
+    "비밀번호가 올바르지",
+    "비밀번호가 잘못",
+    "비밀번호를 잘못",
+    "비밀번호가 맞지 않",
+    "비밀번호 불일치",
+    "틀린 비밀번호",
+    "틀린 인증서 비밀번호",
+    "잘못된 비밀번호",
+    "잘못된 인증서 비밀번호",
+    "올바르지 않은 비밀번호",
+    "올바르지 않은 인증서 비밀번호",
+    "암호가 틀",
+    "암호가 일치하지",
+    "암호가 올바르지",
+    "암호가 잘못",
+    "암호를 잘못",
+    "암호가 맞지 않",
+    "암호 불일치",
+    "틀린 암호",
+    "틀린 인증서 암호",
+    "잘못된 암호",
+    "잘못된 인증서 암호",
+    "올바르지 않은 암호",
+    "올바르지 않은 인증서 암호",
+    "인증서 로그인에 실패",
 )
+
+# "비밀번호 오류 시 인증서가 잠깁니다" 같은 조건 안내 문구는 제외하고 실제 오류 통지만 잡는다.
+_CERT_ERROR_NOTICE_PATTERN = re.compile(r"(?:비밀번호|암호)\s*오류(?!\s*시)")
 
 
 def _validate_config_path(path: Path) -> Path:
@@ -115,7 +142,8 @@ class CertAuthBlockedError(CertCredentialError):
         msg = (
             f"{base}: 직전 인증서 비밀번호 거절로 잠금 방지 중입니다. "
             f"추가 시도를 중단합니다. 로그인 금고(`py -3.12 -m jhvault card {item_ref}`)에서 "
-            "비밀번호를 확인·변경해 주세요."
+            "비밀번호를 바꿔 저장하거나, 비밀번호가 맞다면 카드 상단의 "
+            "「그대로 한 번 더 시도 (잠금 해제)」를 눌러 주세요."
         )
         if detail:
             msg = f"{base}: {detail}"
@@ -723,7 +751,12 @@ def is_cert_rejection_message(text: str | None) -> bool:
     """대화상자·알림창 문구가 인증서 비밀번호 거절(불일치·오류)인지 판별한다."""
     if not text:
         return False
-    return bool(_CERT_REJECTION_PATTERN.search(str(text)))
+    normalized = " ".join(str(text).split())
+    if not normalized:
+        return False
+    if any(phrase in normalized for phrase in _CERT_REJECTED_PHRASES):
+        return True
+    return bool(_CERT_ERROR_NOTICE_PATTERN.search(normalized))
 
 
 # ----------------------------------------------------------------------------

@@ -420,12 +420,118 @@ def test_wetax_bot_login_timeout_does_not_set_auth_blocked():
 
 
 def test_cert_rejection_message_classifier():
-    assert cred.is_cert_rejection_message("인증서 비밀번호가 올바르지 않습니다.")
+    # 실제 거절 문구는 True
+    assert cred.is_cert_rejection_message("비밀번호가 일치하지 않습니다")
+    assert cred.is_cert_rejection_message("인증서 로그인에 실패하였습니다.")
+    assert cred.is_cert_rejection_message("인증서 비밀번호가 올바르지 않습니다. (1/5회)")
     assert cred.is_cert_rejection_message("비밀번호가 틀렸습니다. (1회 오류)")
     assert cred.is_cert_rejection_message("인증서 암호가 일치하지 않습니다.")
     assert cred.is_cert_rejection_message("잘못된 인증서 비밀번호입니다.")
+    assert cred.is_cert_rejection_message("비밀번호 오류입니다.")
+
+    # 고정 안내 문구·무관한 문구는 반드시 False (오탐 방지)
+    assert not cred.is_cert_rejection_message("암호는 5회까지 입력할 수 있습니다")
+    assert not cred.is_cert_rejection_message("5회 오류 시 인증서가 잠깁니다")
+    assert not cred.is_cert_rejection_message("비밀번호 변경 주기가 초과되었습니다")
+    assert not cred.is_cert_rejection_message("공동인증서 비밀번호 5회 오류 해결 방법 - 메모장")
+    assert not cred.is_cert_rejection_message("비밀번호 오류 시 인증서가 잠깁니다.")
     assert not cred.is_cert_rejection_message("인증서 비밀번호를 입력하세요.")
     assert not cred.is_cert_rejection_message("처리되었습니다.")
+
+
+def test_cert_rejection_window_scopes_to_same_pid_and_post_submit_changes():
+    """무관한 프로세스(메모장)와 클릭 전 고정 문구는 무시하고, 같은 PID의 신규 알림창·추가 문구만 감지한다."""
+    from types import ModuleType
+
+    windows: dict[int, dict] = {
+        100: {
+            "pid": 5000,
+            "cls": "#32770",
+            "title": "전자 서명 작성",
+            "visible": True,
+            "children": [
+                (1001, "Static", "암호는 5회까지 입력할 수 있습니다"),
+                (1002, "Static", "5회 오류 시 인증서가 잠깁니다"),
+                (1003, "Edit", "비밀번호가 일치하지 않습니다"),  # Edit 입력칸은 읽지 않음
+            ],
+        },
+        101: {
+            "pid": 5000,
+            "cls": "#32770",
+            "title": "기존 보조 창",
+            "visible": True,
+            "children": [(1011, "Static", "비밀번호가 일치하지 않습니다")],  # 클릭 전부터 있던 창
+        },
+        200: {
+            "pid": 9999,
+            "cls": "Notepad",
+            "title": "공동인증서 비밀번호 5회 오류 해결 방법 - 메모장",
+            "visible": True,
+            "children": [(2001, "Static", "비밀번호가 일치하지 않습니다.")],  # 무관한 프로세스
+        },
+        201: {
+            "pid": 9999,
+            "cls": "#32770",
+            "title": "메모장 알림",
+            "visible": True,
+            "children": [(2011, "Static", "인증서 로그인에 실패하였습니다.")],  # 무관한 프로세스의 #32770
+        },
+    }
+
+    fake_win32gui = ModuleType("win32gui")
+
+    def _enum_windows(cb, acc):
+        for h in list(windows.keys()):
+            cb(h, acc)
+
+    def _enum_children(hwnd, cb, acc):
+        for child_hwnd, _cls, _text in windows[hwnd]["children"]:
+            cb(child_hwnd, acc)
+
+    def _child_lookup(hwnd):
+        for w in windows.values():
+            for ch, c_cls, c_txt in w["children"]:
+                if ch == hwnd:
+                    return c_cls, c_txt
+        return "", ""
+
+    fake_win32gui.EnumWindows = _enum_windows
+    fake_win32gui.EnumChildWindows = _enum_children
+    fake_win32gui.IsWindowVisible = lambda h: bool(windows[h]["visible"])
+    fake_win32gui.GetWindowText = lambda h: windows[h]["title"] if h in windows else _child_lookup(h)[1]
+    fake_win32gui.GetClassName = lambda h: windows[h]["cls"] if h in windows else _child_lookup(h)[0]
+    fake_win32gui.GetWindowThreadProcessId = lambda h: (1, windows[h]["pid"])
+
+    bot = APP.WetaxBot(lambda _m: None, cred.wrap_secret("Pw!1"), 1)
+
+    with patch.dict(sys.modules, {"win32gui": fake_win32gui}):
+        # 기준선(PID) 캡처 전에는 어떤 창도 오탐하지 않는다.
+        assert bot._find_cert_rejection_window() is None
+
+        # [확인] 클릭 직전 기준선 스냅샷 캡처
+        bot._capture_cert_dialog_baseline(fake_win32gui, 100)
+        # 무관한 프로세스(PID 9999 메모장·#32770), 기존 창(101), 기존 고정 안내 문구, Edit 칸 모두 무시
+        assert bot._find_cert_rejection_window() is None
+
+        # 1) 같은 프로세스(PID 5000)가 [확인] 클릭 이후 새로 띄운 거절 알림창(HWND 102)은 즉시 감지
+        windows[102] = {
+            "pid": 5000,
+            "cls": "#32770",
+            "title": "알림",
+            "visible": True,
+            "children": [(1021, "Static", "비밀번호가 일치하지 않습니다.")],
+        }
+        detected = bot._find_cert_rejection_window()
+        assert detected is not None
+        assert "비밀번호가 일치하지 않습니다" in detected
+
+        # 2) 새 알림창 대신 인증서 창(HWND 100) 자체에 거절 문구가 새로 추가된 경우도 감지
+        del windows[102]
+        assert bot._find_cert_rejection_window() is None
+        windows[100]["children"].append((1004, "Static", "인증서 로그인에 실패하였습니다."))
+        detected_inline = bot._find_cert_rejection_window()
+        assert detected_inline is not None
+        assert "인증서 로그인에 실패하였습니다" in detected_inline
 
 
 # ----------------------------------------------------------------------------
@@ -496,10 +602,23 @@ def test_gui_vault_mode_run_and_card_popup():
     assert status["registered"] is True
     assert "금고 등록됨" in app.cert_status_var.set.call_args.args[0]
 
-    # [공동인증서 금고 설정] 버튼 → 별도 프로세스 card cert 호출
+    # [공동인증서 금고 설정] 버튼 → 비동기 스레드에서 별도 프로세스 card cert 호출 + 완료 후 상태 갱신
+    app._cert_card_opening = False
+    app.cert_vault_btn = Mock()
+    done_evt = __import__("threading").Event()
+
+    def _run_after(_delay, cb):
+        cb()
+        done_evt.set()
+
+    app.after.side_effect = _run_after
     with patch.object(APP, "launch_cert_card", return_value=True) as launch_card:
         APP.App.on_open_cert_vault(app)
+        assert done_evt.wait(timeout=3)
     launch_card.assert_called_once_with("cert", vault=vault)
+    app.cert_vault_btn.configure.assert_any_call(state="disabled")
+    app.cert_vault_btn.configure.assert_any_call(state="normal")
+    assert app._cert_card_opening is False
 
     # [실행] → 금고에서 Secret으로 꺼내 _start_job 호출, config.json에 cert_password 미저장
     saved_cfgs: list[dict] = []

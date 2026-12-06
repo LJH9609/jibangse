@@ -57,9 +57,9 @@
 대화 중에 AI가 고객 과세증명서를 받을 때는 GUI를 띄우지 않고 `wetax.headless` 또는 `지방세_v<버전>.py`의 `HeadlessRunner`를 부른다(결정 0014). [명단 엑셀로 일괄 실행]과 같은 코드라서 위임 확인·등록 → 사람마다 신청만 → 출력은 낸 순서대로 나중에(신청 먼저·출력 나중, 결정 0012)가 그대로 지켜진다. 한 사람이어도 이것을 쓴다. 신청·출력 순서를 임시 스크립트에서 다시 짜지 않는다(사람마다 신청하고 바로 출력을 기다리게 짜서 대기 시간이 사람 수만큼 쌓인 일이 있다). `docs/contracts.md`의 "API가 없다"는 다른 프로그램이 쓰는 공개 API가 없다는 뜻이고 이 방식을 막는 말이 아니다.
 
 1. `py -3.12`로 실행한다. 고정 진입점 `wetax.headless`(`run_headless` 함수 또는 CLI `py -3.12 -m wetax.headless status|run`)를 쓰거나 `지방세_v*.py`의 `HeadlessRunner`를 불러 `runner.run(people)`만 호출한다.
-2. **AI는 비밀번호를 절대 복호화하거나 다루지 않는다.** `load_config()`·`_unprotect()`로 비밀번호를 꺼내지 않고, `runner.run(people)`처럼 비밀번호·인증서 순번 인자 없이 호출한다(비밀번호를 인자로 주면 오류로 차단된다). 프로그램 내부가 공통 로그인 금고 `cert` 항목(없을 때만 `config.json` 예비)에서 직접 꺼내 `Secret.use()`로 인증서 창에 입력한다.
+2. **AI는 비밀번호를 절대 복호화하거나 다루지 않는다.** `load_config()`·`_unprotect()`로 비밀번호를 꺼내지 않고, `runner.run(people)`처럼 비밀번호·인증서 순번 인자 없이 호출한다(비밀번호를 인자로 주면 오류로 차단된다). 프로그램 내부가 공통 로그인 금고 `cert` 항목(없을 때만 `config.json` 예비)에서 직접 꺼내 `Secret.use()`로 인증서 창에 입력한다. **AI는 `JHVAULT_DISABLE=1`을 켜지 않는다.**
    - 미등록(`result["fatal"] == "NEED_LOGIN cert"`, 종료 코드 `3`)이면 `py -3.12 -m jhvault card cert`를 안내해 사용자가 별도 카드 창에 직접 입력하도록 요청한 뒤 다시 실행한다.
-   - 잠금 방지(`result["fatal"] == "AUTH_BLOCKED cert"`, 종료 코드 `4`)이면 **다시 시도하지 않고** 사용자에게 로그인 금고(`py -3.12 -m jhvault card cert`)에서 비밀번호 확인·변경을 요청한다.
+   - 잠금 방지(`result["fatal"] == "AUTH_BLOCKED cert"`, 종료 코드 `4`)이면 **다시 시도하지 않고** 사용자에게 로그인 금고(`py -3.12 -m jhvault card cert`)에서 비밀번호를 바꿔 저장하거나, 비밀번호가 맞다면 카드 상단의 「그대로 한 번 더 시도 (잠금 해제)」를 눌러 달라고 요청한다.
 3. 발급 전에 `output/`의 기존 과세증명서 PDF 본문을 읽어, 이미 받은 연도·항목은 다시 발급하지 않는다.
 4. 호출 예시:
    - Python: `from wetax.headless import run_headless` → `result = run_headless([(이름, 주민번호, [연도, ...]), ...], log=print, select=고르는함수)`

@@ -80,8 +80,10 @@ py -3.12 -m pytest tests/test_captcha.py -q   # 로컬 OCR 설치 확인
 | 이름 | 기본 | 의미 |
 |---|---|---|
 | `TWOCAPTCHA_API_KEY` | 없음 | 공통 로그인 금고 `twocaptcha` 항목이 없을 때만 예비로 사용하는 2CAPTCHA API 키 |
-| `JHVAULT_DIR` | `%LOCALAPPDATA%\JHLoginVault` | 공통 로그인 금고 폴더 경로 재지정(시험·격리용) |
-| `JHVAULT_DISABLE` | 없음 | `1`이면 금고를 건너뛰고 기존 `config.json`·입력칸 폴백만 사용 |
+| `JHVAULT_HOME` | 자동 탐색 | 공통 로그인 금고(`jhvault`) 패키지 위치 재지정(시험·특수 배치용) |
+| `JHVAULT_DIR` | `%LOCALAPPDATA%\JHLoginVault` | 공통 로그인 금고 데이터 폴더 경로 재지정(시험·격리용) |
+| `JHVAULT_DISABLE` | 없음 | `1`이면 금고를 건너뛰고 기존 `config.json`·입력칸 폴백만 사용(긴급 회귀 전용, AI는 켜지 않음) |
+| `WETAX_CONFIG_PATH` | `프로그램 폴더\config.json` | `config.json` 위치 재지정(시험·격리용) |
 | `CAPTCHA_METHOD` | `auto` | `twocaptcha` / `paddleocr` / `ddddocr` / `auto`(2CAPTCHA→PaddleOCR→ddddocr) |
 | `CAPTCHA_TIMEOUT` | `20` | 2CAPTCHA 한 건 풀이 대기(초) |
 | `CAPTCHA_RETRY` | `3` | 2CAPTCHA 업로드 재시도 |

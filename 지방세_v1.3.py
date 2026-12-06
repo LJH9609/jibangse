@@ -276,6 +276,10 @@ class WetaxBot:
         self.submitted_request_id = None
         self._last_search_year = None     # 조회 팝업에서 마지막으로 검색한 연도(표 갱신 판정용)
         self._diag_logged = set()         # 실제 화면 확인용 진단 로그를 한 번만 남기기 위한 표시
+        self._cert_dialog_hwnd = None
+        self._cert_dialog_pid = None
+        self._cert_pre_submit_hwnds: set[int] = set()
+        self._cert_pre_submit_texts: set[str] = set()
 
     @property
     def cert_password(self):
@@ -378,13 +382,95 @@ class WetaxBot:
                 vault=self._vault,
             )
 
+    def _reset_cert_dialog_baseline(self) -> None:
+        self._cert_dialog_hwnd = None
+        self._cert_dialog_pid = None
+        self._cert_pre_submit_hwnds = set()
+        self._cert_pre_submit_texts = set()
+
+    @staticmethod
+    def _get_window_pid(win32gui, hwnd: int) -> int | None:
+        """창 핸들의 소유 프로세스 ID(PID)를 조회한다. 확인할 수 없으면 None."""
+        getter = getattr(win32gui, "GetWindowThreadProcessId", None)
+        if callable(getter):
+            try:
+                res = getter(hwnd)
+                pid = res[1] if isinstance(res, tuple) and len(res) >= 2 else int(res)
+                return pid if pid > 0 else None
+            except Exception:
+                return None
+        try:
+            import win32process
+
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            return pid if pid > 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _collect_window_texts(win32gui, hwnd: int) -> list[str]:
+        """창 제목과 정적 텍스트(Static·RichEdit20W)만 수집한다(Edit 입력칸은 읽지 않음)."""
+        texts: list[str] = []
+        try:
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if title:
+                texts.append(title)
+        except Exception:
+            pass
+
+        def _enum_child(child_hwnd, _c):
+            try:
+                c_cls = win32gui.GetClassName(child_hwnd)
+                if c_cls in ("Static", "RichEdit20W"):
+                    t = (win32gui.GetWindowText(child_hwnd) or "").strip()
+                    if t:
+                        texts.append(t)
+            except Exception:
+                pass
+
+        try:
+            win32gui.EnumChildWindows(hwnd, _enum_child, None)
+        except Exception:
+            pass
+        return texts
+
+    def _capture_cert_dialog_baseline(self, win32gui, hwnd: int) -> None:
+        """[확인] 클릭 직전의 인증서 창 PID, 기존 창 목록, 기존 고정 안내 문구를 스냅샷으로 저장한다."""
+        pid = self._get_window_pid(win32gui, hwnd)
+        self._cert_dialog_hwnd = hwnd
+        self._cert_dialog_pid = pid
+        self._cert_pre_submit_texts = set(self._collect_window_texts(win32gui, hwnd))
+        pre_hwnds: set[int] = {hwnd}
+        if pid is not None:
+            def _enum_pre(top_hwnd, _):
+                try:
+                    if win32gui.IsWindowVisible(top_hwnd) and self._get_window_pid(win32gui, top_hwnd) == pid:
+                        pre_hwnds.add(top_hwnd)
+                except Exception:
+                    pass
+
+            try:
+                win32gui.EnumWindows(_enum_pre, None)
+            except Exception:
+                pass
+        self._cert_pre_submit_hwnds = pre_hwnds
+
     def _find_cert_rejection_window(self) -> str | None:
-        """보안 모듈·인증서 창이 띄운 비밀번호 오류 알림창(#32770) 문구를 탐지한다."""
+        """인증서 창과 같은 프로세스가 [확인] 클릭 이후 새로 띄운 알림창·추가 문구에서만 거절을 탐지한다.
+
+        무관한 프로세스(메모장 등)나 입력 전부터 있던 고정 안내 문구는 판별 대상에서 완전히 제외한다.
+        """
+        if self._cert_dialog_pid is None:
+            return None
         try:
             import win32gui
         except ImportError:
             return None
 
+        target_pid = self._cert_dialog_pid
+        cert_hwnd = self._cert_dialog_hwnd
+        pre_hwnds = self._cert_pre_submit_hwnds
+        pre_texts = self._cert_pre_submit_texts
         found_msg: list[str] = []
 
         def _enum_top(hwnd, _):
@@ -393,28 +479,27 @@ class WetaxBot:
             try:
                 if not win32gui.IsWindowVisible(hwnd):
                     return
-                cls = win32gui.GetClassName(hwnd)
-                title = win32gui.GetWindowText(hwnd) or ""
-                if cls != "#32770" and not any(
-                    kw in title for kw in ("전자 서명", "인증서", "위택스", "AnySign", "MagicLine", "KSign", "VestCert")
-                ):
+                if self._get_window_pid(win32gui, hwnd) != target_pid:
                     return
-                texts: list[str] = [title]
 
-                def _enum_child(child_hwnd, _c):
-                    try:
-                        c_cls = win32gui.GetClassName(child_hwnd)
-                        if c_cls in ("Static", "RichEdit20W", "Edit"):
-                            t = win32gui.GetWindowText(child_hwnd) or ""
-                            if t:
-                                texts.append(t)
-                    except Exception:
-                        pass
+                if hwnd == cert_hwnd:
+                    # 인증서 창 자체는 [확인] 클릭 전 스냅샷에 없던 새로 추가된 글자만 검사한다.
+                    current_texts = self._collect_window_texts(win32gui, hwnd)
+                    added = [t for t in current_texts if t not in pre_texts]
+                    if not added:
+                        return
+                    candidate = " ".join(added)
+                elif hwnd not in pre_hwnds:
+                    # 같은 프로세스가 [확인] 클릭 이후 새로 띄운 알림창(#32770 등)만 검사한다.
+                    texts = self._collect_window_texts(win32gui, hwnd)
+                    if not texts:
+                        return
+                    candidate = " ".join(texts)
+                else:
+                    return
 
-                win32gui.EnumChildWindows(hwnd, _enum_child, None)
-                combined = " ".join(t.strip() for t in texts if t.strip())
-                if is_cert_rejection_message(combined):
-                    found_msg.append(mask_text(combined[:160]))
+                if is_cert_rejection_message(candidate):
+                    found_msg.append(mask_text(candidate[:160]))
             except Exception:
                 pass
 
@@ -451,6 +536,7 @@ class WetaxBot:
 
         # 공동인증서 버튼
         self.last_dialog = None
+        self._reset_cert_dialog_baseline()
         self.log("공동인증서 로그인 선택")
         btn = page.locator("#btnCertLogin")
         if btn.count() == 0:
@@ -477,7 +563,8 @@ class WetaxBot:
                         detail=(
                             f"인증서 비밀번호가 거절되었습니다({rejection}). "
                             "잠금 방지를 위해 추가 시도를 중단합니다. "
-                            "로그인 금고에서 비밀번호를 확인·변경해 주세요."
+                            "로그인 금고에서 비밀번호를 바꿔 저장하거나, 비밀번호가 맞다면 카드 상단의 "
+                            "「그대로 한 번 더 시도 (잠금 해제)」를 눌러 주세요."
                         ),
                     )
             if self.is_logged_in():
@@ -571,7 +658,8 @@ class WetaxBot:
                 self.log("암호 입력 길이가 맞지 않습니다. 직접 입력해 주세요.")
                 return False
 
-            # 4) 확인 (UIA Invoke)
+            # 4) 확인 (UIA Invoke) — 클릭 직전 창 스냅샷을 저장해 이후 새로 뜬 거절 알림만 감지한다.
+            self._capture_cert_dialog_baseline(win32gui, hwnd)
             ok = [c for c in kids if c.friendly_class_name() == "Button" and c.window_text() == "확인"][0]
             ok.invoke()
             return True
@@ -1582,7 +1670,10 @@ class App(tk.Tk):
             text = "⚠ 금고 파일 손상 — [공동인증서 금고 설정]에서 다시 저장해 주세요."
             color = "#b91c1c"
         elif status["auth_blocked"]:
-            text = "⚠ 비밀번호 거절로 잠금 방지 중(AUTH_BLOCKED) — [공동인증서 금고 설정]에서 확인·변경하세요."
+            text = (
+                "⚠ 비밀번호 거절로 잠금 방지 중(AUTH_BLOCKED) — [공동인증서 금고 설정]에서 "
+                "비밀번호를 바꿔 저장하거나, 맞다면 「그대로 한 번 더 시도 (잠금 해제)」를 누르세요."
+            )
             color = "#b91c1c"
         elif status["registered"]:
             hint = f"  {status['display_hint']}" if status["display_hint"] else ""
@@ -1604,15 +1695,39 @@ class App(tk.Tk):
         return status
 
     def on_open_cert_vault(self):
-        """별도 프로세스로 공통 로그인 금고의 공동인증서(cert) 카드 팝업을 연다."""
-        try:
-            changed = launch_cert_card("cert", vault=getattr(self, "_vault", None))
-        except Exception as exc:
-            messagebox.showerror("공동인증서 금고 설정", mask_text(str(exc)))
+        """별도 프로세스로 공통 로그인 금고의 공동인증서(cert) 카드 팝업을 비동기 실행한다."""
+        if getattr(self, "_cert_card_opening", False) is True:
             return
-        self._refresh_cert_status()
-        if changed:
-            self.log("공동인증서 금고 설정이 갱신되었습니다.")
+        self._cert_card_opening = True
+        btn = getattr(self, "cert_vault_btn", None)
+        if btn is not None:
+            btn.configure(state="disabled")
+        vault = getattr(self, "_vault", None)
+
+        def _finish(changed, error):
+            self._cert_card_opening = False
+            if btn is not None:
+                try:
+                    btn.configure(state="normal")
+                except Exception:
+                    pass
+            if error is not None:
+                messagebox.showerror("공동인증서 금고 설정", mask_text(str(error)))
+                return
+            self._refresh_cert_status()
+            if changed:
+                self.log("공동인증서 금고 설정이 갱신되었습니다.")
+
+        def _worker():
+            try:
+                changed = launch_cert_card("cert", vault=vault)
+                error = None
+            except Exception as exc:
+                changed = False
+                error = exc
+            self.after(0, lambda c=changed, e=error: _finish(c, e))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _resolve_gui_credentials(self):
         """금고 모드에서 실행 직전 공동인증서 자격 증명을 이중 읽기로 꺼낸다."""

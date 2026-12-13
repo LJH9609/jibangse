@@ -53,7 +53,10 @@ def _year(value) -> int:
     text = _text(value)
     if not re.fullmatch(r"\d{4}", text):
         raise ValueError("연도는 4자리 숫자여야 합니다")
-    return int(text)
+    year = int(text)
+    if len(str(year)) != 4:
+        raise ValueError("과세연도는 0으로 시작하지 않는 4자리 숫자로 입력하세요")
+    return year
 
 
 def _looks_like_header(values) -> bool:

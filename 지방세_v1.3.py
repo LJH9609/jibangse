@@ -1851,6 +1851,9 @@ class App(tk.Tk):
             if not all(re.fullmatch(r"\d{4}", text) for text in year_texts):
                 raise ValueError("연도 형식")
             y1, y2 = map(int, year_texts)
+            if not all(len(str(year)) == 4 for year in (y1, y2)):
+                messagebox.showwarning("입력 확인", "과세연도는 0으로 시작하지 않는 4자리 숫자로 입력하세요.")
+                return
         except ValueError:
             messagebox.showwarning("입력 확인", "과세연도를 4자리 숫자로 입력하세요.")
             return

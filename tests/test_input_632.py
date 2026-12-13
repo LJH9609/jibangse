@@ -84,7 +84,7 @@ def input_app(start, end):
     return app
 
 
-@pytest.mark.parametrize('start,end,years', [('0000', '0000', [0]), ('9999', '9999', [9999]),
+@pytest.mark.parametrize('start,end,years', [('1000', '1000', [1000]), ('9999', '9999', [9999]),
                                            ('2025', '2015', list(range(2015, 2026)))])
 def test_gui_keeps_custom_years_and_existing_reverse_span(start, end, years):
     app = input_app(start, end)

@@ -57,11 +57,10 @@ def _year(value) -> int:
 
 
 def _looks_like_header(values) -> bool:
-    try:
-        _year(values[2])
-        return False
-    except (ValueError, IndexError):
-        return True
+    labels = [re.sub(r"\s+", "", _text(value)) for value in values]
+    accepted = ({"이름", "성명"}, {"주민등록번호", "주민번호"},
+                {"시작연도", "시작년도"}, {"끝연도", "끝년도", "종료연도", "종료년도"})
+    return len(labels) == 4 and all(label in options for label, options in zip(labels, accepted))
 
 
 def parse_rows(rows) -> List[Person]:

@@ -37,23 +37,26 @@ OCR도 읽지 못합니다(이전 버전이 매번 실패한 원인). 지금은 
 
 ## Python 3.12 자동 재실행
 
-`paddlepaddle`/`ddddocr`는 아직 Python 3.13/3.14용 배포판이 없어 로컬 OCR은
-3.12에서만 동작합니다. 그래서 프로그램은 시작할 때 자기 버전을 확인하고,
-3.12가 아니면 설치된 3.12(`py -3.12` 또는 표준 설치 경로)를 찾아 **같은 인자로
-자동으로 다시 실행**합니다(`wetax/python_launcher.py`). `python 지방세_v<버전>.py`,
-더블클릭, `py 지방세_v<버전>.py` 어느 쪽으로 띄워도 됩니다.
+`paddlepaddle`은 Python 3.14용 배포판이 없어 로컬 OCR은 3.12에서만 동작합니다.
+그래서 프로그램은 시작할 때 자기 버전을 확인하고, 3.12가 아니면 저장소 폴더의
+`.venv`(uv로 만든 3.12 가상환경) 또는 직접 설치한 3.12(`py -3.12`·표준 설치 경로)를
+찾아 **같은 인자로 자동으로 다시 실행**합니다(`wetax/python_launcher.py`).
+`지방세 실행.cmd` 더블클릭, `py 지방세_v<버전>.py` 어느 쪽으로 띄워도 됩니다.
 
-- 3.12가 설치돼 있지 않으면 안내 문구를 남기고 현재 버전으로 계속 진행합니다
-  (자동 풀이만 꺼지고 수동 입력으로 동작). `py install 3.12` 후 다시 실행하세요.
-- 재실행을 막고 싶으면 `WETAX_NO_REEXEC=1`을 설정합니다.
+- 3.12가 어디에도 없으면 uv로 `.venv`를 만들고 `requirements.txt`를 설치한 뒤 다시 뜹니다
+  (처음 한 번 몇 분). uv도 없으면 `py -m pip install uv` 안내를 남기고 멈춥니다.
+- 재실행을 막고 현재 버전으로 억지로 돌리려면 `WETAX_NO_REEXEC=1`을 설정합니다(자동 풀이만 꺼짐).
 - 2CAPTCHA만 쓸 경우(`requests`만 필요)에는 어떤 버전에서도 동작합니다.
 
 ## 설치
 
 ### 로컬 OCR (무료 — Python 3.12)
 
+새 PC(3.14 + uv)는 따로 할 일이 없습니다 — `.venv`에 `requirements.txt`가 다 들어갑니다.
+3.12를 직접 설치한 PC:
+
 ```powershell
-py -3.12 -m pip install playwright pywin32 pywinauto pypdfium2 paddleocr paddlepaddle pillow numpy ddddocr
+py -3.12 -m pip install -r requirements.txt
 py -3.12 -m playwright install chromium
 ```
 
@@ -85,7 +88,7 @@ $env:CAPTCHA_ANSWER_LENGTH = "6"       # 정답 자릿수(기본 6, 0이면 4~8�
 $env:CAPTCHA_DIGITS_ONLY = "1"         # 숫자만 정답으로 인정(기본 1)
 $env:CAPTCHA_DEBUG_DIR = "C:\tmp\logs" # 마지막 캡처 저장 폴더(기본 프로그램 폴더\logs)
 $app = (Get-ChildItem 지방세_v*.py).FullName
-py -3.12 $app
+py $app
 ```
 
 ## 동작 방식 / 문제 해결

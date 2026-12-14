@@ -3,7 +3,8 @@
 ## 실행 환경
 
 - 개발·테스트·실행은 Python 3.12 기준이다. OCR 패키지(paddlepaddle, ddddocr)가 3.13 이상을 지원하지 않는다.
-- 테스트는 `py -3.12 -m pytest -q`로 돌린다. 다른 버전으로 돌리면 `tests/test_issuance.py`가 앱 본체를 불러오는 순간 3.12 재실행이 일어나 GUI가 뜨고 테스트 프로세스가 끝난다.
+- 테스트는 3.12로 돌린다: `py -3.12 -m pytest -q`(3.12를 직접 설치한 PC) 또는 `.venv\Scripts\python.exe -m pytest -q`(uv 가상환경). 다른 버전으로 돌리면 OCR 시험이 건너뛰어진다.
+- 의존성은 `requirements.txt` 한 곳에 적는다. 새 PC의 `.venv`가 이 파일로 만들어진다.
 - 대상 OS는 Windows뿐이다(DPAPI, win32 창 조작, imm32, `os.startfile`).
 
 ## 검증 게이트 (커밋 전)

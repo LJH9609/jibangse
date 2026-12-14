@@ -1,0 +1,19 @@
+# 지방세 프로그램 의존성 (Python 3.12 전용 — paddlepaddle 이 3.14 판을 내지 않는다)
+# 새 PC: uv 가 이 파일로 .venv 를 만든다(`지방세 실행.cmd` 또는 `py -m wetax.python_launcher setup`).
+# 필수
+playwright
+pywin32
+pywinauto
+pypdfium2
+# CAPTCHA 로컬 자동 풀이
+paddleocr
+paddlepaddle
+pillow
+numpy
+ddddocr
+# 명단 엑셀 일괄 실행
+openpyxl
+# 2CAPTCHA(선택, 로그인 금고 twocaptcha 카드에 키가 있을 때)
+requests
+# 오프라인 시험
+pytest

@@ -7,7 +7,7 @@
 - `batch.py`: 일괄 처리 명단 엑셀(A 이름, B 주민번호, C 시작연도, D 끝연도)을 읽어 모든 행을 검사하고 `Person(row, name, rrn, years)` 목록을 돌려준다. 틀린 행이 하나라도 있으면 `BatchListError(errors=[행별 사유])`. `make_template(path)`는 빈 명단 양식(머리글, 텍스트 형식 주민번호 칸, 연도 입력 제한, `작성 방법` 시트)을 새로 만든다.
 - `credentials.py`: 공통 로그인 금고(`vault_link.py` → `jhvault`) 연결, 공동인증서(`cert`)·2CAPTCHA(`twocaptcha`) 이중 읽기, 잠금(`AUTH_BLOCKED`·`auth_rejected`) 연동, 불투명 `Secret` 및 `SecretMasker` 마스킹.
 - `headless.py`: AI 세션·CLI용 고정 진입점(`py -3.12 -m wetax.headless status|run`, `run_headless`). 비밀번호 인자를 일절 받지 않으며 실행 시점에 `지방세_v*.py`의 `HeadlessRunner`를 동적으로 불러 연결한다.
-- `python_launcher.py`: 3.12가 아니면 3.12로 다시 실행.
+- `python_launcher.py`: 3.12가 아니면 3.12로 다시 실행. 저장소 `.venv`(uv로 만든 3.12) → 직접 설치한 3.12 순으로 찾고, 없으면 uv로 `.venv`를 만든다(`py -m wetax.python_launcher setup|status`).
 - `ime.py`: Tk 위젯의 Windows IME 조합 글꼴 맞추기.
 
 ## 맡지 않는 일
@@ -32,7 +32,7 @@
 - [확인] 찾기는 입력칸 조상 방향(6단계까지) 가장 가까운 확인·조회·검색·입력·확인하기·검증 버튼이 우선이다. 새로고침·음성·닫기·취소는 절대 누르지 않는다. 조상에서 못 찾으면 버튼을 누르지 않고 Enter를 친다. 화면 전체에서 "확인" 버튼을 찾는 대체 경로는 발급신청 화면의 다른 [확인]을 누를 수 있어 없앴다 — 다시 넣지 않는다.
 - `CaptchaSolver.solve(image_data, check_stop=None)`: 수단 사이와 2CAPTCHA 대기 중(0.25초마다) `check_stop`을 부르고, 그 예외를 삼키지 않고 원래 예외 그대로 올린다. 풀이 수단 안의 `except Exception`이 중지 예외를 먹지 않도록 내부에서는 `_StopSignal`(BaseException)로 감싼다. `check_stop` 인자를 받지 않는 수단도 그대로 동작해야 한다(시그니처를 보고 넘긴다).
 - 2CAPTCHA 주소는 `https://`만 쓴다.
-- `reexec_if_needed`: 이미 3.12, EXE로 굳힌 실행, `WETAX_NO_REEXEC` 설정 중 하나면 아무것도 안 한다. 자식 프로세스에는 `WETAX_NO_REEXEC=1`을 넣는다. 3.12를 못 찾거나 재실행이 실패하면 종료하지 않고 현재 인터프리터로 돌아간다.
+- `reexec_if_needed`: 이미 3.12, EXE로 굳힌 실행, `WETAX_NO_REEXEC` 설정 중 하나면 아무것도 안 한다. 자식 프로세스에는 `WETAX_NO_REEXEC=1`을 넣는다. 3.12를 못 찾으면 uv로 `.venv`를 만들고(`requirements.txt` 설치, playwright가 있으면 Chromium까지), uv가 없으면 설치 안내 후 종료 코드 2, 설치 실패면 1로 멈춘다(현재 버전으로 조용히 계속하지 않는다). 설치를 끝까지 마친 `.venv`만 쓴다(`.venv/.wetax_ready`에 requirements.txt 해시). `module=`을 주면 `python -m 모듈`로 다시 실행하고 저장소를 `PYTHONPATH`에 넣는다(`wetax.headless`의 `main`이 이것을 부른다). 앱 본체는 `__name__ == "__main__"`일 때만 재실행한다 — 다른 코드가 불러올 때 GUI가 뜨지 않게.
 - `get_solver`는 잠금 아래에서 한 번만 풀이기를 만든다(OCR 초기화가 1~2분).
 
 ## 구현 방식
@@ -48,6 +48,6 @@
 - `tests/test_captcha.py`: 정답 정규화(헷갈리는 글자 보정), 6자리 형식, 투명 배경 합성, 선 제거, 확대, 디버그 저장, 첫 유효 답 선택, 2CAPTCHA https 사용, 2CAPTCHA 대기 중 중지가 2초 안에 전달됨, `check_stop` 없는 수단 호환, 실제 위택스 캡처(`tests/fixtures/wetax_captcha/<정답>.png`) 인식률 — 6장 중 4장 이상.
 - `tests/test_captcha_browser.py`: 로컬 HTML로 위택스 마크업 재현. 이미지 재다운로드 금지, id 없는 화면의 대체 탐색, iframe 안 CAPTCHA, 새로고침 후 새 src 대기, [확인] 버튼 우선순위와 새로고침/음성 제외, 화면의 다른 [확인]은 누르지 않고 Enter, 풀이 중 중지 전달, 레이어 알림 닫기, 오답 시 재시도, 6자리 아닌 답 거부, iframe 입력 + 부모 알림, 수단 없음 → `False`.
 - `tests/test_issuance.py`의 `BatchListTests`: 머리글·숫자 셀·연도 역순, 앞자리 0 복원, 모든 틀린 행 보고(빈 이름·자릿수·범위·연도 형식·중복), 0명·501명, 실제 xlsx를 읽고 파일이 바뀌지 않음. `BatchTemplateTests`: 양식 머리글·텍스트 형식·빈 양식 거부·채운 뒤 읽기, 양식 저장 버튼(저장·열기·취소·잠긴 파일).
-- `tests/test_python_launcher.py`: 가드 환경변수·EXE·이미 3.12면 무동작, 찾은 인터프리터로 재실행 후 자식 종료 코드로 종료, 3.12 없으면 계속, 실제 3.14→3.12 재실행.
+- `tests/test_python_launcher.py`: 가드 환경변수·EXE·이미 3.12면 무동작, 찾은 인터프리터로 재실행 후 자식 종료 코드로 종료, 3.12·uv 없으면 안내 후 멈춤, uv로 `.venv` 생성 단계·실패 시 미완성 표시·requirements 변경 감지, `-m` 재실행, 실제 3.14→3.12 재실행, 3.14만 있는 PC 흉내(uv 없음 → 멈춤, `WETAX_UV_E2E=1`이면 uv가 3.12를 받아 `.venv`에서 다시 뜸).
 - `tests/test_ime.py`: 여러 배율에서 IME 글꼴 높이·이름이 Tk 글꼴과 같은지 실제 API로 다시 읽어 확인.
 - 추가 테스트도 위택스·2CAPTCHA에 접속하지 않는다. 실제 캡처를 fixture로 넣을 때는 파일 이름을 정답으로 짓는다.

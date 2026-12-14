@@ -95,7 +95,7 @@ class ReexecGuardTests(unittest.TestCase):
         self.assertTrue(any("boom" in line for line in logs))
 
     def test_module_reexec_uses_dash_m_and_repo_on_pythonpath(self):
-        root = Path("C:/repo")
+        root = Path(tempfile.gettempdir()) / "wetax_repo"
         with patch.dict(os.environ, {}, clear=False), \
                 patch.object(sys, "version_info", (3, 14, 0, "final", 0)), \
                 patch.object(pl, "find_python312", return_value=["fake-python"]), \

@@ -5,29 +5,40 @@
 - Windows 10/11, 세무사 본인 PC.
 - Google Chrome 설치(없으면 내장 Chromium으로 뜨지만 인증서 프로그램 호환이 안 될 수 있다).
 - 위택스 공동인증서 로그인에 필요한 인증서 보안 프로그램이 이 PC에 설치돼 있고, 세무사 공동인증서가 등록돼 있어야 한다.
-- Python 3.12 (Windows용 `py` 런처 포함). 다른 버전이 기본이어도 된다 — 3.12만 설치돼 있으면 프로그램이 알아서 3.12로 다시 뜬다.
+- 프로그램은 Python 3.12로 돈다(`paddlepaddle` 이 3.14 판을 내지 않는다). 새 PC는 Python 3.14(+`py` 런처)와 uv만 설치하면 된다 — 프로그램이 uv로 이 폴더에 3.12 가상환경(`.venv`)을 만들어 그 안에서 돈다. 3.12를 직접 설치한 PC(지금 PC)는 그대로 그 3.12로 돈다.
 
-## 처음 설치 (순서대로)
+## 처음 설치 — 새 PC (Python 3.14 + uv)
+
+```powershell
+# 1) Python 3.14 와 uv
+winget install Python.Python.3.14        # 이미 있으면 건너뜀
+py -m pip install uv                     # 또는 winget install astral-sh.uv
+
+# 2) 저장소 폴더에서 `지방세 실행.cmd` 를 더블클릭하면 끝.
+#    처음 실행 때 uv 가 3.12 를 받아 .venv 를 만들고 requirements.txt 와 Chromium 을 설치한 뒤 프로그램을 띄운다(몇 분).
+#    미리 준비만 하려면:
+py -m wetax.python_launcher setup        # .venv 생성·설치(다시 부르면 requirements.txt 대로 갱신)
+py -m wetax.python_launcher status       # 쓸 3.12 와 uv 위치 확인
+```
+
+- 3.12를 찾는 순서: 저장소 `.venv`(설치를 끝까지 마친 것만) → 직접 설치한 3.12(`py -3.12`, python.org 설치 위치, PATH의 `python3.12`) → 둘 다 없으면 uv로 `.venv` 생성.
+- uv도 없으면 `py -m pip install uv` 안내를 남기고 멈춘다(종료 코드 2). 설치가 중간에 실패하면 종료 코드 1로 멈추며, `.venv` 를 지우고 다시 실행한다.
+- `requirements.txt`·`uv-excludes.txt` 가 바뀌면 다음 실행 때 `.venv` 를 새로 만든다(`.venv\.wetax_ready` 에 설치한 목록의 해시를 적어 둔다). 받은 패키지는 uv 캐시에 있어 두 번째부터는 빠르다.
+- `.venv` 는 커밋하지 않는다(`.gitignore`).
+- `uv-excludes.txt` 의 패키지(`opencv-python`)는 설치하지 않는다. ddddocr(opencv-python)와 paddlex(opencv-contrib-python)가 같은 `cv2` 폴더에 깔려 서로 덮어쓰면 `import cv2` 가 깨진다(2026-12-14 uv 새 설치에서 실측). 3.12를 직접 설치한 PC의 pip 설치는 이 제외를 못 하므로 둘 다 깔린다(지금 PC는 그대로 동작).
+
+## 처음 설치 — 3.12를 직접 설치한 PC (기존 방식)
 
 ```powershell
 # 1) Python 3.12가 없으면 설치
 py install 3.12
 py -3.12 --version                      # 3.12.x 확인
 
-# 2) 필수 패키지 — 이것 없이는 실행 불가
-py -3.12 -m pip install playwright pywin32 pywinauto pypdfium2
+# 2) 의존성 — requirements.txt 와 같은 목록
+py -3.12 -m pip install -r requirements.txt
 
 # 3) Playwright 브라우저 — 2) 이후에만 가능
 py -3.12 -m playwright install chromium
-
-# 4) (선택) CAPTCHA 로컬 자동 풀이 — 3.12에서만 설치된다
-py -3.12 -m pip install paddleocr paddlepaddle pillow numpy ddddocr
-
-# 5) (선택) 명단 엑셀 일괄 실행
-py -3.12 -m pip install openpyxl
-
-# 6) (선택) 테스트 도구 — 일괄 처리 테스트에 openpyxl도 필요
-py -3.12 -m pip install pytest openpyxl
 ```
 
 PaddleOCR은 첫 풀이 때 모델을 내려받느라 1~2분 걸린다. 이후엔 캐시를 쓴다.
@@ -35,8 +46,7 @@ PaddleOCR은 첫 풀이 때 모델을 내려받느라 1~2분 걸린다. 이후�
 2CAPTCHA를 쓰려면(유료, 어떤 Python 버전에서도 동작) 공통 로그인 금고의 `twocaptcha` 카드에 API 키를 등록한다(`py -3.12 -m jhvault card twocaptcha`). 금고에 없을 때만 환경변수 `TWOCAPTCHA_API_KEY`를 예비로 사용한다:
 
 ```powershell
-py -3.12 -m pip install requests
-py -3.12 -m jhvault card twocaptcha
+py -3.12 -m jhvault card twocaptcha      # requests 는 requirements.txt 에 들어 있다
 ```
 
 공동인증서는 공통 로그인 금고의 `cert` 카드(전자신고·지방세 공용)에 등록한다. 앱 화면의 **[공동인증서 금고 설정]** 버튼이나 터미널 명령으로 등록할 수 있다:
@@ -48,16 +58,19 @@ py -3.12 -m jhvault card cert
 ## 실행
 
 ```powershell
+# 가장 쉬운 방법: 저장소 폴더의 `지방세 실행.cmd` 더블클릭
 $app = (Get-ChildItem 지방세_v*.py).FullName
-py -3.12 $app   # python으로 띄우거나 더블클릭해도 3.12로 다시 뜬다
+py $app         # 어떤 Python으로 띄워도 .venv 또는 설치된 3.12로 다시 뜬다
 ```
 
 화면 없는 무인 일괄 실행(AI 세션·명단 엑셀, 비밀번호 인자 없음):
 
 ```powershell
-py -3.12 -m wetax.headless status
-py -3.12 -m wetax.headless run --excel <명단.xlsx> [--tax-filter 재산세]
+py -m wetax.headless status                # 3.12가 아니면 .venv/설치된 3.12로 다시 뜬다(결과는 stdout, 안내는 stderr)
+py -m wetax.headless run --excel <명단.xlsx> [--tax-filter 재산세]
 ```
+
+`py -3.12 ...` 로 불러도 된다(3.12를 직접 설치한 PC).
 
 EXE로 만들어 쓰지 않는다. 코드에 EXE 실행 시 경로 처리가 남아 있지만 현재 배포 방식은 스크립트 직접 실행이다.
 
@@ -67,10 +80,12 @@ EXE로 만들어 쓰지 않는다. 코드에 EXE 실행 시 경로 처리가 남
 
 ```powershell
 py -3.12 -m pytest -q                         # 전체 (약 1~2분, OCR 실측 테스트 포함)
+.venv\Scripts\python.exe -m pytest -q        # 새 PC(uv 가상환경) — pytest 는 requirements.txt 에 들어 있다
 py -3.12 -m pytest tests/test_captcha.py -q   # 로컬 OCR 설치 확인
 ```
 
-- 반드시 3.12로 돌린다. 3.14로 돌리면 앱 모듈을 불러오는 순간 GUI가 뜬다.
+- 3.12로 돌린다(3.14에는 paddlepaddle 이 없어 OCR 시험이 건너뛰어진다).
+- 3.14만 있는 새 PC 흉내 시험(`tests/test_python_launcher.py` 의 `Only314SimulationTests`): uv가 없으면 안내 후 멈추는지는 늘 돌고, uv가 3.12를 실제로 받아 `.venv` 를 만들고 그 안에서 다시 뜨는지는 `WETAX_UV_E2E=1`(네트워크로 3.12를 받음)일 때만 돈다.
 - 브라우저 테스트는 Playwright Chromium이 필요하다(설치 3단계).
 - OCR 실측 테스트는 OCR 엔진이 없으면 건너뛴다. IME 테스트는 Windows에서만 돈다.
 - 인터프리터 재실행 실측 테스트는 3.12와 다른 버전(3.13/3.14)이 둘 다 있어야 돌고, 아니면 건너뛴다.
@@ -90,12 +105,14 @@ py -3.12 -m pytest tests/test_captcha.py -q   # 로컬 OCR 설치 확인
 | `CAPTCHA_ANSWER_LENGTH` | `6` | 정답 자릿수, `0`이면 4~8자 허용. 위택스는 6 |
 | `CAPTCHA_DIGITS_ONLY` | `1` | `0`이 아니면 숫자만 정답 |
 | `CAPTCHA_DEBUG_DIR` | `프로그램 폴더\logs` | 마지막 캡처 저장 위치. 앱이 시작 시 기본값을 넣는다 |
-| `WETAX_NO_REEXEC` | 없음 | 설정하면 3.12 재실행을 하지 않는다 |
+| `WETAX_NO_REEXEC` | 없음 | 설정하면 3.12 재실행·`.venv` 생성을 하지 않는다(현재 버전으로 억지로 돌림, 자동 풀이만 꺼짐) |
+| `WETAX_UV_E2E` | 없음 | `1`이면 uv가 3.12를 실제로 받아 가상환경을 만드는 시험을 돌린다 |
 
 ## 프로그램이 만드는 파일
 
 | 경로 | 내용 | 지워도 되나 |
 |---|---|---|
+| `.venv/` | uv로 만든 Python 3.12 가상환경(새 PC) | 됨 — 다음 실행 때 다시 만든다(몇 분) |
 | `config.json` | 연도 범위, 인증서 순번, (선택) 암호화된 비밀번호 | 됨 — 다음 실행 때 기본값으로 시작 |
 | `.browser_profile/` | 크롬 영구 프로필 | 앱을 닫은 뒤에만. 지우면 위택스 팝업·인증서 허용 설정을 다시 해야 한다 |
 | `output/` | 과세증명서 PDF, (잠깐) 임시 위임자 엑셀 | PDF는 세무사가 직접 관리. 남아 있는 `위임자등록_*.xlsx`는 삭제 실패분이므로 지운다 |

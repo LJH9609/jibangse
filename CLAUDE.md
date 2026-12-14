@@ -8,6 +8,9 @@
 .
 ├── CLAUDE.md / AGENTS.md          → 이 파일(같은 내용). 전체 개요와 최우선 규칙
 ├── 지방세_v<버전>.py              → 앱 본체: GUI(App) + 위택스 조작(WetaxBot) + 서식 생성 + HeadlessRunner
+├── 지방세 실행.cmd                → 더블클릭 실행(어떤 Python이든 3.12로 다시 뜬다)
+├── requirements.txt               → 의존성 목록(새 PC의 uv 3.12 가상환경 .venv 가 이것으로 만들어진다)
+├── uv-excludes.txt                → uv 설치에서 뺄 패키지(opencv-python, cv2 충돌 방지)
 ├── vault_link.py                  → 공통 로그인 금고(jhvault) 경량 연결 파일(원본과 바이트 일치)
 ├── 위임자등록서식.xlsx            → 위택스 원본 업로드 서식(다시 저장 금지)
 ├── CAPTCHA_SETUP.md               → 사용자용 CAPTCHA 설치·설정 안내
@@ -34,7 +37,7 @@
 
 1. **지정한 항목만, 한 번만 발급하고, 새 신청의 PDF만 저장한다.** 발급 직전 재확인, 제출 전 신청번호 기준선, 제출 1회, 새 민원 ID 정확히 1건 — 이 중 하나라도 어긋나면 멈춘다. 등록·제출을 자동 재시도하지 않는다.
 2. **고객 주민번호와 인증서 비밀번호를 남기거나 내보내지 않는다.** 주민번호는 config·로그에 쓰지 않고 임시 엑셀은 즉시 지운다. 공동인증서 비밀번호와 2CAPTCHA API 키는 공통 로그인 금고(`%LOCALAPPDATA%\JHLoginVault`)에서 먼저 읽고(없을 때만 기존 `config.json`·환경변수를 예비로 사용), 불투명 `Secret.use()`와 `SecretMasker`로만 다룬다. AI는 비밀번호를 복호화하거나 인자로 넘기지 않는다. `config.json`·`.browser_profile/`·`output/`·`logs/`는 커밋하지 않는다. 외부 전송은 CAPTCHA 이미지뿐이다.
-3. **테스트는 오프라인이다.** 위택스·2CAPTCHA 접속, 실제 고객 정보 사용 금지. 커밋 전 `py -3.12 -m pytest -q` 전부 통과.
+3. **테스트는 오프라인이다.** 위택스·2CAPTCHA 접속, 실제 고객 정보 사용 금지. 커밋 전 3.12로 `-m pytest -q` 전부 통과(`py -3.12` 또는 `.venv\Scripts\python.exe`).
 4. **Playwright 객체는 브라우저 스레드에서만 쓰고, 새로 만드는 대기 루프는 매 회 중지를 확인한다.** `StopRequested`를 삼키지 않는다.
 5. **위임자 서식은 zip 안 공유 문자열만 바꾼다.** openpyxl 등으로 다시 저장하면 위택스가 거부한다.
 
@@ -56,7 +59,7 @@
 
 대화 중에 AI가 고객 과세증명서를 받을 때는 GUI를 띄우지 않고 `wetax.headless` 또는 `지방세_v<버전>.py`의 `HeadlessRunner`를 부른다(결정 0014). [명단 엑셀로 일괄 실행]과 같은 코드라서 위임 확인·등록 → 사람마다 신청만 → 출력은 낸 순서대로 나중에(신청 먼저·출력 나중, 결정 0012)가 그대로 지켜진다. 한 사람이어도 이것을 쓴다. 신청·출력 순서를 임시 스크립트에서 다시 짜지 않는다(사람마다 신청하고 바로 출력을 기다리게 짜서 대기 시간이 사람 수만큼 쌓인 일이 있다). `docs/contracts.md`의 "API가 없다"는 다른 프로그램이 쓰는 공개 API가 없다는 뜻이고 이 방식을 막는 말이 아니다.
 
-1. `py -3.12`로 실행한다. 고정 진입점 `wetax.headless`(`run_headless` 함수 또는 CLI `py -3.12 -m wetax.headless status|run`)를 쓰거나 `지방세_v*.py`의 `HeadlessRunner`를 불러 `runner.run(people)`만 호출한다.
+1. Python 3.12로 실행한다: 3.12를 직접 설치한 PC는 `py -3.12`, 3.14만 있는 PC는 저장소의 `.venv\Scripts\python.exe`(uv로 만든 3.12, 없으면 `py -m wetax.python_launcher setup`으로 만든다). CLI `py -m wetax.headless status|run`은 어떤 Python으로 불러도 3.12로 다시 뜬다. 고정 진입점 `wetax.headless`(`run_headless` 함수 또는 CLI)를 쓰거나 `지방세_v*.py`의 `HeadlessRunner`를 불러 `runner.run(people)`만 호출한다.
 2. **AI는 비밀번호를 절대 복호화하거나 다루지 않는다.** `load_config()`·`_unprotect()`로 비밀번호를 꺼내지 않고, `runner.run(people)`처럼 비밀번호·인증서 순번 인자 없이 호출한다(비밀번호를 인자로 주면 오류로 차단된다). 프로그램 내부가 공통 로그인 금고 `cert` 항목(없을 때만 `config.json` 예비)에서 직접 꺼내 `Secret.use()`로 인증서 창에 입력한다. **AI는 `JHVAULT_DISABLE=1`을 켜지 않는다.**
    - 미등록(`result["fatal"] == "NEED_LOGIN cert"`, 종료 코드 `3`)이면 `py -3.12 -m jhvault card cert`를 안내해 사용자가 별도 카드 창에 직접 입력하도록 요청한 뒤 다시 실행한다.
    - 잠금 방지(`result["fatal"] == "AUTH_BLOCKED cert"`, 종료 코드 `4`)이면 **다시 시도하지 않고** 사용자에게 로그인 금고(`py -3.12 -m jhvault card cert`)에서 비밀번호를 바꿔 저장하거나, 비밀번호가 맞다면 카드 상단의 「그대로 한 번 더 시도 (잠금 해제)」를 눌러 달라고 요청한다.
@@ -64,7 +67,7 @@
 4. 호출 예시:
    - Python: `from wetax.headless import run_headless` → `result = run_headless([(이름, 주민번호, [연도, ...]), ...], log=print, select=고르는함수)`
    - 또는 `runner = HeadlessRunner(log, select=고르는함수)` → `people = runner.make_people([(이름, 주민번호, [연도, ...]), ...])` → `result = runner.run(people)`
-   - CLI: `py -3.12 -m wetax.headless status` / `py -3.12 -m wetax.headless run --excel <명단.xlsx> [--tax-filter 재산세]`
+   - CLI: `py -m wetax.headless status` / `py -m wetax.headless run --excel <명단.xlsx> [--tax-filter 재산세]`
    - `select`는 조회 항목 dict(`세목명`·`과세대상`·`관할`·`부과년월`·`year`)를 받아 발급할지 돌려준다. 예: 재산세만 `lambda it: "재산세" in it["세목명"]`. 빼면 일괄 실행처럼 조회된 전부를 발급한다.
    - 조회된 항목은 모두 `조회: 이름 | 연도 | 세목명 | 과세대상 | 관할 | 부과년월` 줄로 로그에 나온다(고르지 않은 것도). 세액·납부 여부는 없으니 발급한 PDF(글자 추출 가능)로 본다.
    - `log`는 문자열 하나를 받는 함수다(`SecretMasker`로 자동 감싸짐). 방지문자 자동 풀이가 실패하면 `[사람 필요]` 줄이 나오니 사용자에게 열린 브라우저에서 입력해 달라고 알린다(최대 5분 기다린다).

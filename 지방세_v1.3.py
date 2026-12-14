@@ -8,14 +8,11 @@
   3단계: 위임 > 위임자 등록 > 세무사 > 서식 업로드 > 위임자 검증 > 동의 > 등록
 
 실행:  python 지방세_v<버전>.py  (또는 더블클릭)
-       어떤 Python으로 띄우든 설치된 3.12를 찾아 자동으로 3.12로 다시 실행한다
+       또는 `지방세 실행.cmd` 더블클릭. 어떤 Python으로 띄우든 3.12로 자동으로 다시 실행한다
        (paddlepaddle이 아직 Python 3.14용 배포가 없어 CAPTCHA 자동 풀이는 3.12에서만
-        동작한다. 3.12가 없으면 현재 버전으로 진행하고 자동 풀이만 꺼진다. CAPTCHA_SETUP.md 참고)
-필요:  py -3.12 -m pip install playwright pywin32 pywinauto pypdfium2
-       py -3.12 -m playwright install chromium
-       (CAPTCHA 자동 풀이: py -3.12 -m pip install paddleocr paddlepaddle pillow numpy ddddocr,
-        또는 requests + TWOCAPTCHA_API_KEY. 아무 것도 없으면 기존처럼 수동 입력으로 폴백)
-       (명단 엑셀 일괄 실행: py -3.12 -m pip install openpyxl)
+        동작한다). 저장소 .venv(uv로 만든 3.12) → 직접 설치한 3.12 순으로 찾고, 둘 다 없으면
+        uv로 .venv를 만들고 requirements.txt를 설치한다. uv도 없으면 설치 방법을 안내하고 멈춘다.
+필요:  requirements.txt (새 PC: py -m pip install uv 뒤 `지방세 실행.cmd`, docs/operations.md 참고)
 """
 import base64
 import json
@@ -34,8 +31,10 @@ from tkinter import filedialog, messagebox, ttk
 from urllib.parse import quote
 
 # 3.12가 아닌 Python으로 실행됐으면 여기서 3.12로 다시 실행하고 끝난다(EXE는 해당 없음).
+# 3.12가 없으면 uv로 저장소 .venv(3.12)를 만든다. 다른 코드(wetax.headless·시험)가 불러올 때는 하지 않는다.
 from wetax.python_launcher import reexec_if_needed
-reexec_if_needed(__file__)
+if __name__ == "__main__":
+    reexec_if_needed(__file__)
 
 from wetax.captcha import warm_up_solver
 from wetax.batch import BatchListError, Person, make_template, read_batch_list

@@ -207,6 +207,11 @@ def run_cli(
 
 
 def main(argv: Sequence[str] | None = None) -> None:
+    # 3.12가 아니면 저장소 .venv(없으면 uv로 생성) 또는 설치된 3.12로 `-m wetax.headless` 를 다시 실행한다.
+    from wetax.python_launcher import reexec_if_needed
+
+    reexec_if_needed(module="wetax.headless", argv=list(argv) if argv is not None else None,
+                     log=lambda line: print(line, file=sys.stderr))
     raise SystemExit(run_cli(argv))
 
 

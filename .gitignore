@@ -13,3 +13,6 @@ logs/
 
 # 로컬 작업 공간
 .dryforge/
+
+# uv 로 만든 Python 3.12 가상환경
+.venv/

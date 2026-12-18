@@ -53,15 +53,17 @@ def _year(value) -> int:
     text = _text(value)
     if not re.fullmatch(r"\d{4}", text):
         raise ValueError("연도는 4자리 숫자여야 합니다")
-    return int(text)
+    year = int(text)
+    if len(str(year)) != 4:
+        raise ValueError("과세연도는 0으로 시작하지 않는 4자리 숫자로 입력하세요")
+    return year
 
 
 def _looks_like_header(values) -> bool:
-    try:
-        _year(values[2])
-        return False
-    except (ValueError, IndexError):
-        return True
+    labels = [re.sub(r"\s+", "", _text(value)) for value in values]
+    accepted = ({"이름", "성명"}, {"주민등록번호", "주민번호"},
+                {"시작연도", "시작년도"}, {"끝연도", "끝년도", "종료연도", "종료년도"})
+    return len(labels) == 4 and all(label in options for label, options in zip(labels, accepted))
 
 
 def parse_rows(rows) -> List[Person]:

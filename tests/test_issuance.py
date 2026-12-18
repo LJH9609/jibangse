@@ -37,6 +37,7 @@ def shared_app():
     만들었다 없애면 스레드를 쓰는 GUI 테스트 뒤에 Tk 생성이 가끔 실패해서, 창은 한 번만 만든다."""
     if 'app' not in _SHARED:
         with patch.object(APP, 'load_config', return_value={}), \
+                patch.object(APP, 'open_vault_or_none', return_value=None), \
                 patch.object(APP, 'preload_native_modules') as preload:
             root = APP.App()
         root.withdraw()
@@ -1344,14 +1345,14 @@ class BatchListBoundaryTests(unittest.TestCase):
         people = self.parse([('첫째', '000000-0000000', '2025', '2025')])
         self.assertEqual([(p.row, p.name) for p in people], [(1, '첫째')])
 
-    def test_first_row_with_bad_start_year_is_taken_as_header(self):
-        # 현재 규칙(docs/business-rules.md): 첫 행의 C열이 4자리 연도가 아니면 머리글로 보고 건너뛴다.
-        # 머리글 없는 명단의 첫 사람이 연도 오타면 오류 없이 빠진다 — docs/tracking/findings.md 참고.
-        people = self.parse([
+    def test_first_row_with_bad_start_year_stops_the_entire_list(self):
+        errors = self.errors_of([
             ('첫째', '000000-0000000', 202, 2025),
             ('둘째', '000000-0000001', 2025, 2025),
         ])
-        self.assertEqual([p.row for p in people], [2])
+        self.assertEqual(len(errors), 1)
+        self.assertIn('1행', errors[0])
+        self.assertIn('4자리', errors[0])
 
     def test_header_like_row_after_the_first_is_an_error(self):
         errors = self.errors_of([
@@ -1743,7 +1744,7 @@ class HeadlessRunnerTests(unittest.TestCase):
         self.bot.query_tax_items.side_effect = query
         self.logs = []
 
-    def run_runner(self, select=None):
+    def run_runner(self, select=None, *, do_issue=True):
         runner = APP.HeadlessRunner(self.logs.append, select=select)
         people = runner.make_people([('가', '0000000000001', [2025]),
                                      ('나', '000000-0000002', [2025]),
@@ -1751,11 +1752,12 @@ class HeadlessRunnerTests(unittest.TestCase):
         from wetax.credentials import CertCredentials, wrap_secret
         creds = CertCredentials(password=wrap_secret('synthetic-cert-pw'), cert_index=1, item_ref='cert', source='vault')
         with patch.object(APP, 'resolve_cert_credentials', return_value=creds), \
+                patch.object(APP, 'open_vault_or_none', return_value=None), \
                 patch.object(APP, 'WetaxBot', return_value=self.bot), \
                 patch.object(APP.threading, 'Thread'), \
                 patch.object(APP, 'make_delegate_excel_rows') as make_rows:
             make_rows.return_value = Mock()
-            result = runner.run(people)
+            result = runner.run(people, do_issue=do_issue)
         self.make_rows = make_rows
         return result
 
@@ -1775,6 +1777,19 @@ class HeadlessRunnerTests(unittest.TestCase):
     def test_without_select_issues_everything_like_batch(self):
         self.run_runner()
         self.assertEqual(self.issued, {'가': ['A1', 'A2'], '나': ['B1'], '다': ['C1']})
+
+    def test_registration_only_distinguishes_confirmed_and_requested_without_success_claim(self):
+        result = self.run_runner(do_issue=False)
+        self.assertEqual([row[2] for row in result['results']], ['완료', '등록 결과 미확인', '완료'])
+        detail = result['results'][1][3]
+        self.assertIn('요청됨', detail)
+        self.assertIn('확인 전 재등록하지 마세요', detail)
+        self.assertNotIn('브라우저', detail)
+        self.assertEqual(result['exit_code'], 0)
+        self.bot.register_delegate.assert_called_once()
+        self.bot.query_tax_items.assert_not_called()
+        self.bot.issue_selected.assert_not_called()
+        self.bot.close.assert_called_once()
 
     def test_registers_only_people_not_yet_registered(self):
         self.run_runner()

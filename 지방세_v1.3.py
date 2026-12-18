@@ -712,7 +712,7 @@ class WetaxBot:
         page.click("#btnRegisterDlgp")
         page.wait_for_timeout(3000)
         self.close_popups()
-        self.log("위임자 등록 요청 완료 (결과는 브라우저 화면을 확인하세요)")
+        self.log("위임자 등록 요청됨 · 결과 미확인 (위택스 위임자 목록에서 결과를 확인하세요. 확인 전 재등록하지 마세요)")
 
 
     # -- 4단계 ---------------------------------------------------------------
@@ -1846,7 +1846,13 @@ class App(tk.Tk):
             return
 
         try:
-            y1, y2 = int(self.year1_var.get()), int(self.year2_var.get())
+            year_texts = [self.year1_var.get().strip(), self.year2_var.get().strip()]
+            if not all(re.fullmatch(r"\d{4}", text) for text in year_texts):
+                raise ValueError("연도 형식")
+            y1, y2 = map(int, year_texts)
+            if not all(len(str(year)) == 4 for year in (y1, y2)):
+                messagebox.showwarning("입력 확인", "과세연도는 0으로 시작하지 않는 4자리 숫자로 입력하세요.")
+                return
         except ValueError:
             messagebox.showwarning("입력 확인", "과세연도를 4자리 숫자로 입력하세요.")
             return
@@ -1891,13 +1897,7 @@ class App(tk.Tk):
 
     def on_run_batch(self):
         use_vault = getattr(self, "_using_vault_ui", False) is True
-        if use_vault:
-            creds = self._resolve_gui_credentials()
-            if creds is None:
-                return
-            pw = creds.password
-            cert_index = creds.cert_index
-        else:
+        if not use_vault:
             pw = self.pw_var.get()
             if not pw:
                 messagebox.showwarning("입력 확인", "공동인증서 비밀번호를 입력하세요.")
@@ -1927,7 +1927,13 @@ class App(tk.Tk):
                 "발급은 명단의 연도에 조회되는 과세내역 전부를 신청합니다.\n\n"
                 "모두 성공하면 명단 파일은 자동으로 삭제됩니다. 진행할까요?", parent=self):
             return
-        if not use_vault:
+        if use_vault:
+            creds = self._resolve_gui_credentials()
+            if creds is None:
+                return
+            pw = creds.password
+            cert_index = creds.cert_index
+        else:
             cert_index = self._cert_index()
             self._store_settings(pw, cert_index)
         self._start_job(self._batch_worker, (people, Path(path), pw, cert_index,
@@ -2194,6 +2200,8 @@ class App(tk.Tk):
 
     def _worker(self, name, rrn, pw, cert_index, do_delegate, do_issue):
         pdfs = []
+        registration_unconfirmed = False
+        stage = "로그인"
         try:
             if do_issue:
                 # OCR 모델 초기화가 느리므로 로그인/위임 단계 동안 백그라운드에서 미리 준비한다
@@ -2206,17 +2214,24 @@ class App(tk.Tk):
             elif self._already_registered(bot, name, rrn):
                 self.log("이미 위임 등록된 고객입니다. 등록을 건너뜁니다.")
             else:
+                stage = "위임자 등록"
                 self._register_with_temporary_excel(bot, name, rrn)
+                registration_unconfirmed = True
             if do_issue:
+                stage = "과세내역 조회·위임자 선택"
                 items = bot.query_tax_items(name, rrn, self.years, self._ask_captcha)
                 if not items:
                     raise RuntimeError("조회된 과세내역이 없습니다.")
                 selected = self._choose_items(items)
                 if not selected:
                     raise StopRequested()
+                stage = "발급·출력"
                 self._issue(bot, name, rrn, selected, pdfs)
-            self.log("완료. 브라우저는 열어 둡니다. 다시 실행하면 이어서 사용합니다.")
-            msg = "절차가 끝났습니다."
+            registration_only_unconfirmed = registration_unconfirmed and not do_issue
+            title = "등록 결과 미확인" if registration_only_unconfirmed else "완료"
+            msg = ("위임자 등록 요청됨 · 결과 미확인. 브라우저 화면에서 등록 결과를 확인하세요."
+                   if registration_only_unconfirmed else "절차가 끝났습니다.")
+            self.log(f"{msg} 브라우저는 열어 둡니다. 다시 실행하면 이어서 사용합니다.")
             if pdfs:
                 msg += "\n\nPDF 저장 위치:\n" + "\n".join(str(p) for p in pdfs)
                 for pdf in pdfs:
@@ -2224,13 +2239,16 @@ class App(tk.Tk):
                         os.startfile(pdf)
                     except Exception:
                         pass
-            self.after(0, lambda: messagebox.showinfo("완료", msg))
+            self.after(0, lambda: messagebox.showinfo(title, msg))
         except StopRequested:
             self.log("중지되었습니다. 브라우저는 열어 둡니다.")
         except Exception as e:
             if isinstance(e, CertAuthBlockedError) and getattr(self, "_using_vault_ui", False) is True:
                 self.after(0, self._refresh_cert_status)
             error_message = mask_text(str(e))
+            error_message = f"{stage} 단계 실패: {error_message}"
+            if registration_unconfirmed:
+                error_message += "\n앞선 위임자 등록은 요청됨 · 결과 미확인입니다. 등록 결과를 브라우저에서 확인하세요."
             if pdfs:
                 # 연도별 신청 도중 멈췄으면 이미 발급된 연도를 알려 중복 재신청을 막는다.
                 error_message += "\n\n이미 발급·저장된 PDF:\n" + "\n".join(str(p) for p in pdfs)
@@ -2256,18 +2274,20 @@ class App(tk.Tk):
         pending = []          # 낸 순서대로 (명단 순번, 신청번호, 이름표) — 아직 출력하지 않은 신청
         stopped = False
         fatal = None
+        confirmed_registrations = set()
         try:
             if do_issue:
                 threading.Thread(target=warm_up_solver, daemon=True).start()
             bot = self._ensure_bot(pw, cert_index)
             bot.login()
             if do_delegate:
-                self._register_batch(bot, people, results)
+                confirmed_registrations = self._register_batch(bot, people, results)
             for i, person in enumerate(people):
                 if i in results:
                     continue                      # 등록 실패한 사람은 발급하지 않는다
                 if not do_issue:
-                    results[i] = ("완료", "위임자 등록")
+                    results[i] = (("완료", "기존 위임자 목록에서 등록 확인") if i in confirmed_registrations
+                                  else ("등록 결과 미확인", "위임자 등록 요청됨 · 위택스 위임자 목록에서 결과를 확인하세요. 확인 전 재등록하지 마세요"))
                     continue
                 self.log(f"[{i + 1}/{len(people)}] {person.name} 발급 시작")
                 # 세션이 끊겼으면 여기서 다시 로그인한다(안 하면 뒤 사람 전원이 실패한다).
@@ -2289,7 +2309,7 @@ class App(tk.Tk):
                     if i in issue:
                         issue[i]["error"] = str(e)     # 결과는 이미 낸 신청을 출력한 뒤 정한다
                     else:
-                        results[i] = ("실패", str(e))
+                        results[i] = ("실패", f"과세내역 조회·위임자 선택: {e}")
                     self.log(f"{person.name}: 실패 - {e}")
                 finally:
                     # 이미 낸 신청은 실패·중지여도 출력 대상에 남긴다(재신청하면 중복 발급).
@@ -2368,25 +2388,27 @@ class App(tk.Tk):
         """이미 등록된 사람은 빼고, 나머지를 한 서식으로 등록한다. 실패하면 사람마다 따로
         등록해 문제를 가려낸다."""
         todo = []
+        confirmed = set()
         for i, person in enumerate(people):
             if self._already_registered(bot, person.name, person.rrn):
+                confirmed.add(i)
                 self.log(f"{person.name}: 이미 위임 등록됨 - 등록 건너뜀")
             else:
                 todo.append((i, person))
         self.log(f"2단계: 위임자 {len(people)}명 중 이미 등록 {len(people) - len(todo)}명, "
                  f"신규 등록 {len(todo)}명")
         if not todo:
-            return
+            return confirmed
         xlsx = make_delegate_excel_rows([(p.name, p.rrn) for _, p in todo])
         try:
             bot.register_delegate(xlsx)
-            return
+            return confirmed
         except StopRequested:
             raise
         except Exception as e:
             if len(todo) == 1:
                 results[todo[0][0]] = ("실패", f"위임자 등록: {e}")
-                return
+                return confirmed
             self.log(f"일괄 등록 실패({e}) - 한 명씩 다시 등록합니다.")
         finally:
             self._delete_temp_excel(xlsx)
@@ -2398,17 +2420,19 @@ class App(tk.Tk):
             except Exception as e:
                 results[i] = ("실패", f"위임자 등록: {e}")
                 self.log(f"{person.name}: 위임자 등록 실패 - {e}")
+        return confirmed
 
     def _finish_batch(self, people, source, results, stopped, fatal):
         done = sum(1 for status, _ in results.values() if status in ("완료", "발급 없음"))
         failed = [i for i, (status, _) in results.items() if status in ("실패", PRINT_CHECK_NEEDED)]
         issued_without_pdf = any(status == PRINT_CHECK_NEEDED for status, _ in results.values())
+        unconfirmed = sum(status == "등록 결과 미확인" for status, _ in results.values())
         lines = []
         for i, person in enumerate(people):
             status, detail = results.get(i, ("미처리", ""))
             lines.append(f"{person.row}행 {person.name}: {status}" + (f" - {detail}" if detail else ""))
             self.log(lines[-1])
-        complete = not stopped and fatal is None and len(results) == len(people) and not failed
+        complete = not stopped and fatal is None and done == len(people) and len(results) == len(people)
         if complete:
             try:
                 source.unlink()
@@ -2420,9 +2444,13 @@ class App(tk.Tk):
                     "다시 실행하기 전에 완료된 행을 명단에서 지우세요(중복 발급 방지).")
             if issued_without_pdf:
                 tail += "\n출력 확인이 필요한 행도 명단에서 지우고, 위택스에서 해당 신청번호로 확인·출력하세요."
+            if unconfirmed:
+                tail += "\n등록 결과 미확인인 행은 위택스 위임자 목록에서 결과를 확인한 뒤 재실행 여부를 판단하세요."
         head = "일괄 처리가 중지되었습니다." if stopped else (
             f"일괄 처리를 중단했습니다: {fatal}" if fatal else "일괄 처리가 끝났습니다.")
         summary = f"{head}\n완료 {done}명 / 실패 {len(failed)}명 / 전체 {len(people)}명\n\n"
+        if unconfirmed:
+            summary += f"등록 결과 미확인 {unconfirmed}명\n\n"
         shown = lines[:30] + ([f"... 외 {len(lines) - 30}명(진행 로그 참고)"] if len(lines) > 30 else [])
         msg = summary + "\n".join(shown) + "\n\n" + tail
         box = messagebox.showinfo if complete else messagebox.showwarning
@@ -2569,7 +2597,9 @@ class HeadlessRunner:
 
         반환: {"results": [(번호, 이름, 상태, 설명), ...], "pdfs": {이름: [경로, ...]},
                "stopped": bool, "fatal": 오류 문구 또는 None, "exit_code": int}
-        상태는 완료 / 발급 없음 / 신청 완료·출력 확인 필요 / 실패 / 중지 / 미처리.
+        상태는 완료 / 발급 없음 / 등록 결과 미확인 / 신청 완료·출력 확인 필요 / 실패 / 중지 / 미처리.
+        등록만 요청한 경우는 결과 미확인, 기존 위임자 목록에서 확인한 경우만 완료다.
+        종료코드 0은 일괄 실행의 종료를 뜻하므로 개별 results의 상태를 반드시 확인한다.
         미등록이면 fatal="NEED_LOGIN cert"(exit_code=3), 잠김이면 fatal="AUTH_BLOCKED cert"(exit_code=4).
         출력 확인이 필요하거나 출력 전에 중지된 신청은 위택스 신청내역에서 같은 신청번호로 확인·출력한다."""
         forbidden_kw = {"pw", "password", "cert_password"}

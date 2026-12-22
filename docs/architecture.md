@@ -28,6 +28,7 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 | `wetax.batch` | 일괄 처리 명단 엑셀 읽기·검사 → 사람 목록 | → openpyxl(선택 설치, 읽기 전용) |
 | `wetax.credentials` | 공통 로그인 금고(`vault_link.py` → `jhvault`) 연결, 공동인증서·2CAPTCHA 이중 읽기, 잠금 연동, `Secret`·`SecretMasker` | → `vault_link` (`jhvault`, 선택) |
 | `wetax.headless` | AI 세션·CLI용 고정 진입점(`py -3.12 -m wetax.headless`) | → `wetax.credentials`, `wetax.batch`, 동적 `지방세_v<버전>.py` |
+| `wetax.run_log` | 진행 줄을 성명·과세대상을 가려 날짜별 파일에 덧붙임(예외를 내지 않음) | 없음 |
 | `wetax.python_launcher` | 인터프리터 버전 확인·재실행 | 없음 |
 | `wetax.ime` | Windows IME 조합창 글꼴 설정 | 없음 |
 
@@ -70,4 +71,4 @@ Windows 데스크톱에서 도는 단일 프로세스 GUI 프로그램이다. �
 
 ## 디스크 위치 (모두 프로그램 폴더 기준)
 
-프로그램 폴더는 스크립트가 있는 폴더(EXE로 굳힌 경우 실행 파일 폴더)다. `위임자등록서식.xlsx`(원본 서식, 커밋 대상), `output/`(PDF·임시 엑셀), `config.json`, `.browser_profile/`(크롬 영구 프로필), `logs/captcha_debug_last.png`.
+프로그램 폴더는 스크립트가 있는 폴더(EXE로 굳힌 경우 실행 파일 폴더)다. `위임자등록서식.xlsx`(원본 서식, 커밋 대상), `output/`(PDF·임시 엑셀), `config.json`, `.browser_profile/`(크롬 영구 프로필), `logs/captcha_debug_last.png`, `logs/wetax_<YYYYMMDD>.log`(진행 기록).

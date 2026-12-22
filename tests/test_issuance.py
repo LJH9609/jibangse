@@ -1188,6 +1188,16 @@ class WetaxFlowTests(unittest.TestCase):
         self.page.goto('https://test.invalid/apply')
         self.assertEqual(self.search_keys(2025), [])
 
+    def test_total_text_and_paging_on_the_popup_mark_the_count_as_unverified(self):
+        html_page = self.search_page({'2025': [['t1', '재산세']]})
+        for extra, marked in (('총 1건', False), ('총 3건', True), ('<div class="paging">1 2</div>', True)):
+            with self.subTest(extra=extra):
+                self.bot.count_check_notes = {}
+                self.serve(html_page.replace('<div id="popTxtDtcn">', '<div id="popTxtDtcn">' + extra))
+                self.page.goto('https://test.invalid/apply')
+                self.assertEqual(self.search_keys(2025), ['txpm:t1'])
+                self.assertEqual(bool(APP.count_check_note(self.bot)), marked)
+
     def test_failed_search_response_stops(self):
         self.serve(self.search_page({'2025': [['t1', '재산세']]}))
         self.context.route('**/search*', lambda route: route.fulfill(status=500, body='error'))

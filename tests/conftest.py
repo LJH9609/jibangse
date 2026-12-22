@@ -126,6 +126,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
     os.environ["JHVAULT_DIR"] = str(_SESSION_TMP_DIR / "session_vault")
     os.environ["WETAX_CONFIG_PATH"] = str(_SESSION_TMP_DIR / "session_config.json")
+    os.environ["WETAX_LOG_DIR"] = str(_SESSION_TMP_DIR / "logs")     # 시험 줄이 실제 진행 기록에 섞이지 않게
     os.environ.pop("TWOCAPTCHA_API_KEY", None)
 
     orig_validate = cred_mod._validate_config_path

@@ -99,6 +99,7 @@ py -3.12 -m pytest tests/test_captcha.py -q   # 로컬 OCR 설치 확인
 | `JHVAULT_DIR` | `%LOCALAPPDATA%\JHLoginVault` | 공통 로그인 금고 데이터 폴더 경로 재지정(시험·격리용) |
 | `JHVAULT_DISABLE` | 없음 | `1`이면 금고를 건너뛰고 기존 `config.json`·입력칸 폴백만 사용(긴급 회귀 전용, AI는 켜지 않음) |
 | `WETAX_CONFIG_PATH` | `프로그램 폴더\config.json` | `config.json` 위치 재지정(시험·격리용) |
+| `WETAX_LOG_DIR` | `프로그램 폴더\logs` | 진행 기록 파일 폴더 재지정(시험·격리용) |
 | `CAPTCHA_METHOD` | `auto` | `twocaptcha` / `paddleocr` / `ddddocr` / `auto`(2CAPTCHA→PaddleOCR→ddddocr) |
 | `CAPTCHA_TIMEOUT` | `20` | 2CAPTCHA 한 건 풀이 대기(초) |
 | `CAPTCHA_RETRY` | `3` | 2CAPTCHA 업로드 재시도 |
@@ -118,6 +119,7 @@ py -3.12 -m pytest tests/test_captcha.py -q   # 로컬 OCR 설치 확인
 | `output/` | 과세증명서 PDF, (잠깐) 임시 위임자 엑셀 | PDF는 세무사가 직접 관리. 남아 있는 `위임자등록_*.xlsx`는 삭제 실패분이므로 지운다 |
 | `logs/captcha_debug_last.png` | 마지막 CAPTCHA 캡처 | 됨 |
 | `logs/crash.log` | 실행 시작 시각과, 프로그램이 통째로 죽었을 때의 스레드별 위치 | 됨. 비정상 종료 원인을 볼 때 쓴다 |
+| `logs/wetax_<YYYYMMDD>.log` | 날짜별 진행 기록(성명은 명단 순번으로, 과세대상은 가려서 남김. 신청번호로 찾는다) | 됨. 자동으로 지우지 않는다 |
 
 앱의 [저장 폴더 열기]가 `output/`을 연다(없으면 만든다).
 

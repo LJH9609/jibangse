@@ -61,6 +61,7 @@ from wetax.credentials import (
 )
 from wetax.ime import sync_composition_font
 from wetax.official_print import OfficialPrintError, PRINT_INIT_SCRIPT, render_pdf
+from wetax.run_log import RunLog
 
 
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -70,11 +71,13 @@ TEMPLATE_XLSX = BASE_DIR / "위임자등록서식.xlsx"
 OUT_DIR = BASE_DIR / "output"
 CONFIG_PATH = Path(os.environ["WETAX_CONFIG_PATH"]) if os.environ.get("WETAX_CONFIG_PATH") else (BASE_DIR / "config.json")
 USER_DATA_DIR = BASE_DIR / ".browser_profile"
+# 진행 기록 파일(logs/wetax_날짜.log). WETAX_LOG_DIR은 시험이 실제 기록에 섞이지 않게 하는 용도다.
+RUN_LOG = RunLog(os.environ.get("WETAX_LOG_DIR") or BASE_DIR / "logs")
 
 # 프로그램 버전. 동작이 바뀌는 변경을 main에 합칠 때 올리고(v1.0 → v1.1, 흐름이 크게 바뀌면 v2.0)
 # 같은 이름으로 git 태그를 단다. 창 제목과 실행 로그 첫 줄에 나온다.
 # 이 파일 이름도 같이 바꾼다(지방세_<APP_VERSION>.py, git mv). 다르면 테스트가 실패한다.
-APP_VERSION = "v1.3"
+APP_VERSION = "v1.4"
 
 WETAX_MAIN = "https://www.wetax.go.kr/main.do"
 WETAX_LOGIN = "https://www.wetax.go.kr/login.do"
@@ -84,6 +87,10 @@ WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문�
 WETAX_RESULT_WAIT_SEC = 360     # 신청 후 민원상태 '완료'를 기다리는 최대 시간(위택스 안내: 5분 후 확인)
 PRINT_RENDER_WAIT_SEC = 60
 PRINT_CHECK_NEEDED = "신청 완료·출력 확인 필요"
+# 화면 안내보다 덜 읽은 것으로 보이거나 건수를 확인하지 못한 사람. 발급은 했지만 빠진 항목이 있을 수 있어 완료로 세지 않는다.
+COUNT_CHECK_NEEDED = "조회 건수 확인 필요"
+COUNT_CHECK_GUIDE = ("그대로 다시 실행하면 이미 신청한 항목이 중복 신청될 수 있습니다. "
+                     "위택스에서 빠진 항목이 있는지 확인하고 빠진 것만 신청하세요.")
 # 일괄 처리: 출력하지 않은 신청이 이만큼 쌓이면 가장 먼저 낸 신청부터 출력한다. 신청내역 첫 화면에서
 # 밀려나지 않게 하려는 한도다(위택스 신청내역 한 화면의 행 수는 미확인, 10행 이상으로 가정).
 PENDING_PRINT_LIMIT = 5
@@ -249,6 +256,12 @@ class SelectionNotRetained(RuntimeError):
     아직 제출 전이므로 연도별로 따로 신청해야 한다."""
 
 
+def count_check_note(bot) -> str:
+    """방금 조회한 사람의 건수 의심 사유(없으면 빈 문자열)."""
+    notes = getattr(bot, "count_check_notes", None)
+    return ", ".join(notes.values()) if isinstance(notes, dict) else ""
+
+
 class WetaxBot:
     def __init__(
         self,
@@ -274,6 +287,7 @@ class WetaxBot:
         self.application_ids_before = None
         self.submitted_request_id = None
         self._last_search_year = None     # 조회 팝업에서 마지막으로 검색한 연도(표 갱신 판정용)
+        self.count_check_notes = {}       # 연도 -> 건수 의심 사유. 사람마다 조회를 시작할 때 비운다
         self._diag_logged = set()         # 실제 화면 확인용 진단 로그를 한 번만 남기기 위한 표시
         self._cert_dialog_hwnd = None
         self._cert_dialog_pid = None
@@ -1024,7 +1038,10 @@ class WetaxBot:
     def _log_search_diagnostics(self, year, rows):
         """실제 위택스 화면으로만 확인할 수 있는 사실을 로그에 남긴다(값은 남기지 않는다).
         - 행 데이터의 항목 이름: 연도 항목이 있으면 범위 검색 1회로 바꿀 수 있다.
-        - 페이지 나누기 흔적·'총 N건' 문구와 읽은 행 수의 차이: 한 페이지만 읽고 있는지 확인."""
+        - '총 N건' 문구, 읽은 행 수, 쪽 나눔 요소: 한 페이지만 읽고 있는지 확인.
+        덜 읽은 것으로 보이거나 확인 자체를 못 하면 count_check_notes에 적어 그 사람 결과를
+        「조회 건수 확인 필요」로 만든다. '총 N건'이 있으면 그 수로만 판단하고(쪽 나눔 요소는 한 쪽짜리
+        결과에도 늘 있을 수 있다), 없을 때만 2쪽 이상이나 다음 쪽이 실제로 있는지 본다."""
         try:
             info = self.page.evaluate("""() => {
                 const first = document.querySelector('input[name=chkItem]');
@@ -1033,26 +1050,56 @@ class WetaxBot:
                 const pop = document.querySelector('#popTxtDtcn');
                 const text = pop ? (pop.innerText || '').replace(/\\s+/g, ' ') : '';
                 const total = text.match(/총\\s*([\\d,]+)\\s*건/);
-                const paging = pop && pop.querySelector(
-                    '[class*=paging], [class*=pagination], [class*=pager], [id*=paging], [id*=pagination]');
+                const boxes = pop ? Array.from(pop.querySelectorAll(
+                    '[class*=paging], [class*=pagination], [class*=pager], [id*=paging], [id*=pagination]')) : [];
+                const shown = el => el.getClientRects().length > 0;
+                // 보이는 쪽 번호가 2 이상("1/3" 꼴 포함). 한 쪽 행 수를 고르는 select의 숫자는 쪽 번호가 아니다.
+                const hasLaterNumber = box => {
+                    const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+                    while (walker.nextNode()) {
+                        const parent = walker.currentNode.parentElement;
+                        if (parent.closest('select, script, style') || !shown(parent)) continue;
+                        const numbers = walker.currentNode.data.split(/[\\s\\/|]+/).filter(t => /^\\d+$/.test(t));
+                        if (numbers.some(n => Number(n) >= 2)) return true;
+                    }
+                    return false;
+                };
+                // 누를 수 있는 [다음]. 이동할 쪽이 적혀 있으면 2쪽 이상일 때만 다음 쪽이 있는 것으로 본다.
+                const hasNext = box => Array.from(box.querySelectorAll('a, button, [role=button]')).some(el => {
+                    const img = el.querySelector('img');
+                    const label = [el.textContent, el.title, el.getAttribute('aria-label'), el.className,
+                                   img && img.alt].join(' ');
+                    if (!/다음|next/i.test(label) || !shown(el)) return false;
+                    if (el.closest('[disabled], [aria-disabled=true], .disabled')) return false;
+                    const move = [el.getAttribute('onclick'), el.getAttribute('href')].join(' ');
+                    const target = el.dataset.page || (move.match(/page\\w*=(\\d+)/i)
+                                                       || move.match(/\\(\\s*['"]?(\\d+)/) || [])[1];
+                    return !target || !(Number(target) < 2);
+                });
                 return {keys: data ? Object.keys(data) : [], total: total ? total[1] : null,
-                        paging: !!paging};
+                        paging: boxes.length > 0, more: boxes.some(box => hasLaterNumber(box) || hasNext(box))};
             }""")
-        except Exception:
+            total = int(info["total"].replace(",", "")) if info["total"] else None
+        except Exception as exc:
+            self.log(f"{year}년 건수 확인: 화면의 건수를 읽지 못했습니다({type(exc).__name__}), 읽은 행 {len(rows)}건")
+            self.count_check_notes[year] = f"{year}년 건수 확인 못 함(읽은 행 {len(rows)}건)"
             return
         if info["keys"] and "keys" not in self._diag_logged:
             self._diag_logged.add("keys")
             self.log("과세내역 행 데이터 항목(실제 화면 확인용): " + ", ".join(info["keys"]))
-        if info["paging"] and "paging" not in self._diag_logged:
-            self._diag_logged.add("paging")
-            self.log("조회 팝업에 페이지 나누기 요소가 있습니다 - 한 페이지만 읽고 있는지 확인이 필요합니다.")
-        if info["total"] and int(info["total"].replace(",", "")) != len(rows):
-            self.log(f"{year}년 안내 문구 '총 {info['total']}건'과 읽은 행 수 {len(rows)}건이 다릅니다"
-                     " - 페이지 나누기 여부를 확인하세요.")
+        self.log(f"{year}년 건수 확인: 화면 {'총 건수 표시 없음' if total is None else f'총 {total}건'}, "
+                 f"읽은 행 {len(rows)}건, 쪽 나눔 요소 {'있음' if info['paging'] else '없음'}"
+                 + (", 다음 쪽 있음" if info["more"] else ""))
+        if total is not None:
+            if total != len(rows):
+                self.count_check_notes[year] = f"{year}년 화면 안내 총 {total}건·읽은 행 {len(rows)}건"
+        elif info["more"]:
+            self.count_check_notes[year] = f"{year}년 다음 쪽이 있음(읽은 행 {len(rows)}건)"
 
     def query_tax_items(self, name, rrn, years, wait_captcha):
         """조회 화면을 복구해 최대 3회 시도한다. 등록/발급은 반복하지 않는다."""
         def query():
+            self.count_check_notes = {}
             self.open_target_search(name, rrn, wait_captcha)
             return self.collect_tax_items(years)
         return self._retry_query(query)
@@ -1818,10 +1865,13 @@ class App(tk.Tk):
 
     def log(self, msg: str):
         safe_msg = mask_text(str(msg))
+        notice = RUN_LOG.write(safe_msg)
         ts = datetime.now().strftime("%H:%M:%S")
         def _append():
             self.log_box.configure(state="normal")
             self.log_box.insert("end", f"[{ts}] {safe_msg}\n")
+            if notice:
+                self.log_box.insert("end", f"[{ts}] {notice}\n")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
         self.after(0, _append)
@@ -2201,7 +2251,9 @@ class App(tk.Tk):
     def _worker(self, name, rrn, pw, cert_index, do_delegate, do_issue):
         pdfs = []
         registration_unconfirmed = False
+        count_note = ""
         stage = "로그인"
+        self._begin_run_log(name, rrn)
         try:
             if do_issue:
                 # OCR 모델 초기화가 느리므로 로그인/위임 단계 동안 백그라운드에서 미리 준비한다
@@ -2220,17 +2272,25 @@ class App(tk.Tk):
             if do_issue:
                 stage = "과세내역 조회·위임자 선택"
                 items = bot.query_tax_items(name, rrn, self.years, self._ask_captcha)
+                RUN_LOG.hide_targets(items)
+                count_note = count_check_note(bot)
                 if not items:
                     raise RuntimeError("조회된 과세내역이 없습니다.")
                 selected = self._choose_items(items)
                 if not selected:
                     raise StopRequested()
                 stage = "발급·출력"
-                self._issue(bot, name, rrn, selected, pdfs)
+                try:
+                    self._issue(bot, name, rrn, selected, pdfs)
+                finally:
+                    count_note = count_check_note(bot)      # 신청 직전 재조회에서 드러난 것도 넣는다
             registration_only_unconfirmed = registration_unconfirmed and not do_issue
             title = "등록 결과 미확인" if registration_only_unconfirmed else "완료"
             msg = ("위임자 등록 요청됨 · 결과 미확인. 브라우저 화면에서 등록 결과를 확인하세요."
                    if registration_only_unconfirmed else "절차가 끝났습니다.")
+            if count_note:
+                title = COUNT_CHECK_NEEDED
+                msg = f"고른 항목은 신청·저장했지만 {COUNT_CHECK_NEEDED}: {count_note}. {COUNT_CHECK_GUIDE}"
             self.log(f"{msg} 브라우저는 열어 둡니다. 다시 실행하면 이어서 사용합니다.")
             if pdfs:
                 msg += "\n\nPDF 저장 위치:\n" + "\n".join(str(p) for p in pdfs)
@@ -2239,7 +2299,8 @@ class App(tk.Tk):
                         os.startfile(pdf)
                     except Exception:
                         pass
-            self.after(0, lambda: messagebox.showinfo(title, msg))
+            box = messagebox.showwarning if count_note else messagebox.showinfo
+            self.after(0, lambda: box(title, msg))
         except StopRequested:
             self.log("중지되었습니다. 브라우저는 열어 둡니다.")
         except Exception as e:
@@ -2249,6 +2310,8 @@ class App(tk.Tk):
             error_message = f"{stage} 단계 실패: {error_message}"
             if registration_unconfirmed:
                 error_message += "\n앞선 위임자 등록은 요청됨 · 결과 미확인입니다. 등록 결과를 브라우저에서 확인하세요."
+            if count_note:
+                error_message += f"\n{COUNT_CHECK_NEEDED}: {count_note}."
             if pdfs:
                 # 연도별 신청 도중 멈췄으면 이미 발급된 연도를 알려 중복 재신청을 막는다.
                 error_message += "\n\n이미 발급·저장된 PDF:\n" + "\n".join(str(p) for p in pdfs)
@@ -2259,6 +2322,9 @@ class App(tk.Tk):
             )
         finally:
             self._reset_buttons()
+
+    def _begin_run_log(self, name, rrn):
+        RUN_LOG.begin([Person(None, name, rrn)])
 
     def _reset_buttons(self):
         self.after(0, lambda: (self.run_btn.configure(state="normal"),
@@ -2275,6 +2341,7 @@ class App(tk.Tk):
         stopped = False
         fatal = None
         confirmed_registrations = set()
+        RUN_LOG.begin(people)
         try:
             if do_issue:
                 threading.Thread(target=warm_up_solver, daemon=True).start()
@@ -2297,8 +2364,12 @@ class App(tk.Tk):
                 submitted = []
                 try:
                     items = bot.query_tax_items(person.name, person.rrn, person.years, self._ask_captcha)
+                    RUN_LOG.hide_targets(items)
                     if not items:
-                        results[i] = ("발급 없음", "조회된 과세내역 없음")
+                        count_note = count_check_note(bot)
+                        results[i] = ((COUNT_CHECK_NEEDED, f"{count_note} · 신청한 항목 없음. "
+                                       "위택스에서 과세내역이 있는지 확인하세요.") if count_note
+                                      else ("발급 없음", "조회된 과세내역 없음"))
                         continue
                     issue[i] = {"pdfs": [], "error": None}
                     # 일괄 모드에서는 명단에 적은 연도의 과세내역 전부가 지정된 발급 대상이다.
@@ -2314,6 +2385,9 @@ class App(tk.Tk):
                 finally:
                     # 이미 낸 신청은 실패·중지여도 출력 대상에 남긴다(재신청하면 중복 발급).
                     pending.extend((i, rid, label) for rid, label in submitted)
+                    if i in issue:
+                        # 신청 직전 재조회에서 드러난 것도 넣으려고 신청 뒤에 읽는다.
+                        issue[i]["count_note"] = count_check_note(bot)
                 while len(pending) >= PENDING_PRINT_LIMIT:
                     self._print_next(bot, people, pending, issue)
             while pending:
@@ -2369,9 +2443,15 @@ class App(tk.Tk):
                               + (f" (이미 저장된 PDF {pdfs}개)" if pdfs else ""))
             elif state["error"]:
                 results[i] = ("실패", state["error"] + (f" (이미 저장된 PDF {pdfs}개)" if pdfs else ""))
+            elif pdfs and state.get("count_note"):
+                results[i] = (COUNT_CHECK_NEEDED,
+                              f"{state['count_note']} · PDF {pdfs}개. {COUNT_CHECK_GUIDE}")
             elif pdfs:
                 results[i] = ("완료", f"PDF {pdfs}개")
             # 신청도 PDF도 없이 중지된 사람은 결과에 넣지 않는다 -> "미처리"
+            if state.get("count_note") and i in results and results[i][0] != COUNT_CHECK_NEEDED:
+                status, detail = results[i]
+                results[i] = (status, f"{detail} / {COUNT_CHECK_NEEDED}: {state['count_note']}")
 
     def _already_registered(self, bot, name, rrn) -> bool:
         """위임자 목록에 이미 있으면 True. 확인 자체가 실패하면(화면 변경 등) 예전처럼 등록을
@@ -2427,6 +2507,7 @@ class App(tk.Tk):
         failed = [i for i, (status, _) in results.items() if status in ("실패", PRINT_CHECK_NEEDED)]
         issued_without_pdf = any(status == PRINT_CHECK_NEEDED for status, _ in results.values())
         unconfirmed = sum(status == "등록 결과 미확인" for status, _ in results.values())
+        count_check = sum(status == "조회 건수 확인 필요" for status, _ in results.values())
         lines = []
         for i, person in enumerate(people):
             status, detail = results.get(i, ("미처리", ""))
@@ -2440,10 +2521,13 @@ class App(tk.Tk):
             except OSError as exc:
                 tail = f"명단 파일을 삭제하지 못했습니다. 직접 삭제해 주세요.\n{source} ({exc})"
         else:
-            tail = ("실패하거나 처리하지 못한 사람이 있어 명단 파일을 남겨 두었습니다.\n"
+            tail = ("실패하거나 처리하지 못했거나 확인이 필요한 사람이 있어 명단 파일을 남겨 두었습니다.\n"
                     "다시 실행하기 전에 완료된 행을 명단에서 지우세요(중복 발급 방지).")
             if issued_without_pdf:
                 tail += "\n출력 확인이 필요한 행도 명단에서 지우고, 위택스에서 해당 신청번호로 확인·출력하세요."
+            if count_check:
+                tail += ("\n조회 건수 확인 필요인 행은 이미 신청한 항목이 있을 수 있습니다. 그대로 다시 실행하면 "
+                         "중복 신청될 수 있으니, 명단에서 지우고 위택스에서 빠진 항목만 확인해 신청하세요.")
             if unconfirmed:
                 tail += "\n등록 결과 미확인인 행은 위택스 위임자 목록에서 결과를 확인한 뒤 재실행 여부를 판단하세요."
         head = "일괄 처리가 중지되었습니다." if stopped else (
@@ -2451,6 +2535,8 @@ class App(tk.Tk):
         summary = f"{head}\n완료 {done}명 / 실패 {len(failed)}명 / 전체 {len(people)}명\n\n"
         if unconfirmed:
             summary += f"등록 결과 미확인 {unconfirmed}명\n\n"
+        if count_check:
+            summary += f"조회 건수 확인 필요 {count_check}명\n\n"
         shown = lines[:30] + ([f"... 외 {len(lines) - 30}명(진행 로그 참고)"] if len(lines) > 30 else [])
         msg = summary + "\n".join(shown) + "\n\n" + tail
         box = messagebox.showinfo if complete else messagebox.showwarning
@@ -2543,6 +2629,7 @@ class _RunnerBot:
     def query_tax_items(self, name, rrn, years, wait_captcha):
         items = self._bot.query_tax_items(name, rrn, years, wait_captcha)
         log = self._runner.log
+        RUN_LOG.hide_targets(items)       # 고르지 않은 항목의 주소도 파일에는 남기지 않는다
         for it in items:
             log(f"조회: {name} | {it.get('year')} | {it.get('세목명')} | {it.get('과세대상')} | "
                 f"{it.get('관할')} | {it.get('부과년월')}")
@@ -2576,7 +2663,7 @@ class HeadlessRunner:
     _settle_issue_results = App._settle_issue_results
 
     def __init__(self, log, select=None, *, vault=None):
-        self.log = wrap_log_callback(log)
+        self._screen_log = wrap_log_callback(log)
         self.select = select
         self._vault = vault
         self._active_vault = vault
@@ -2585,6 +2672,14 @@ class HeadlessRunner:
         self.bot = None
         self.pdfs = {}        # 이름 -> 이번 실행에서 저장한 PDF 경로들(낸 순서)
         self.result = None
+
+    def log(self, msg):
+        """호출자의 log로 넘기고, 같은 줄을 진행 기록 파일에도 남긴다."""
+        safe_msg = mask_text(str(msg))
+        notice = RUN_LOG.write(safe_msg)
+        self._screen_log(safe_msg)
+        if notice:
+            self._screen_log(notice)
 
     @staticmethod
     def make_people(rows):
@@ -2597,11 +2692,13 @@ class HeadlessRunner:
 
         반환: {"results": [(번호, 이름, 상태, 설명), ...], "pdfs": {이름: [경로, ...]},
                "stopped": bool, "fatal": 오류 문구 또는 None, "exit_code": int}
-        상태는 완료 / 발급 없음 / 등록 결과 미확인 / 신청 완료·출력 확인 필요 / 실패 / 중지 / 미처리.
+        상태는 완료 / 발급 없음 / 등록 결과 미확인 / 신청 완료·출력 확인 필요 / 조회 건수 확인 필요 /
+        실패 / 중지 / 미처리.
         등록만 요청한 경우는 결과 미확인, 기존 위임자 목록에서 확인한 경우만 완료다.
         종료코드 0은 일괄 실행의 종료를 뜻하므로 개별 results의 상태를 반드시 확인한다.
         미등록이면 fatal="NEED_LOGIN cert"(exit_code=3), 잠김이면 fatal="AUTH_BLOCKED cert"(exit_code=4).
-        출력 확인이 필요하거나 출력 전에 중지된 신청은 위택스 신청내역에서 같은 신청번호로 확인·출력한다."""
+        출력 확인이 필요하거나 출력 전에 중지된 신청은 위택스 신청내역에서 같은 신청번호로 확인·출력한다.
+        조회 건수 확인 필요는 신청은 했지만 빠진 항목이 있을 수 있다는 뜻이다. 다시 실행하면 중복 신청될 수 있다."""
         forbidden_kw = {"pw", "password", "cert_password"}
         if legacy_args or (forbidden_kw & set(legacy_kwargs)):
             raise TypeError(
@@ -2613,6 +2710,7 @@ class HeadlessRunner:
             raise TypeError(f"HeadlessRunner.run()에 알 수 없는 인자가 전달되었습니다: {unknown}")
 
         people_list = list(people)
+        RUN_LOG.begin(people_list)        # 로그인 정보가 없어 바로 끝나도 결과 줄에 이름이 나온다
         active_vault = self._vault if self._vault is not None else open_vault_or_none()
         self._active_vault = active_vault
         try:

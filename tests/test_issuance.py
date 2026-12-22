@@ -1188,6 +1188,30 @@ class WetaxFlowTests(unittest.TestCase):
         self.page.goto('https://test.invalid/apply')
         self.assertEqual(self.search_keys(2025), [])
 
+    def test_total_text_and_paging_on_the_popup_mark_the_count_as_unverified(self):
+        html_page = self.search_page({'2025': [['t1', '재산세']]})
+        paging = '<div class="paging">{}</div>'.format
+        cases = [
+            ('총 1건', False), ('총 3건', True), ('총 1건' + paging('<a>1</a><a>2</a>'), False),
+            ('총 3건' + paging('1'), True),
+            (paging('1 2'), True), (paging('<a>1</a> <a>2</a>'), True), (paging('1/3'), True),
+            (paging(''), False), (paging('<strong>1</strong>'), False), (paging('1/1'), False),
+            (paging('<select><option>10</option><option>20</option></select><b>1</b>'), False),
+            (paging('<b>1</b><a style="display:none">2</a>'), False),
+            (paging('<b>1</b><button>다음</button>'), True),
+            (paging('<b>1</b><a href="#" class="btn_next" onclick="goPage(2); return false">&gt;</a>'), True),
+            (paging('<b>1</b><a href="#" class="btn_next" onclick="goPage(1); return false">&gt;</a>'), False),
+            (paging('<b>1</b><button disabled>다음</button>'), False),
+            (paging('<ul><li><a>1</a></li><li class="disabled"><a>다음</a></li></ul>'), False),
+        ]
+        for extra, marked in cases:
+            with self.subTest(extra=extra):
+                self.bot.count_check_notes = {}
+                self.serve(html_page.replace('<div id="popTxtDtcn">', '<div id="popTxtDtcn">' + extra))
+                self.page.goto('https://test.invalid/apply')
+                self.assertEqual(self.search_keys(2025), ['txpm:t1'])
+                self.assertEqual(bool(APP.count_check_note(self.bot)), marked)
+
     def test_failed_search_response_stops(self):
         self.serve(self.search_page({'2025': [['t1', '재산세']]}))
         self.context.route('**/search*', lambda route: route.fulfill(status=500, body='error'))

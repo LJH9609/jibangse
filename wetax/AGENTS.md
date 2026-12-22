@@ -7,6 +7,7 @@
 - `batch.py`: 일괄 처리 명단 엑셀(A 이름, B 주민번호, C 시작연도, D 끝연도)을 읽어 모든 행을 검사하고 `Person(row, name, rrn, years)` 목록을 돌려준다. 틀린 행이 하나라도 있으면 `BatchListError(errors=[행별 사유])`. `make_template(path)`는 빈 명단 양식(머리글, 텍스트 형식 주민번호 칸, 연도 입력 제한, `작성 방법` 시트)을 새로 만든다.
 - `credentials.py`: 공통 로그인 금고(`vault_link.py` → `jhvault`) 연결, 공동인증서(`cert`)·2CAPTCHA(`twocaptcha`) 이중 읽기, 잠금(`AUTH_BLOCKED`·`auth_rejected`) 연동, 불투명 `Secret` 및 `SecretMasker` 마스킹.
 - `headless.py`: AI 세션·CLI용 고정 진입점(`py -3.12 -m wetax.headless status|run`, `run_headless`). 비밀번호 인자를 일절 받지 않으며 실행 시점에 `지방세_v*.py`의 `HeadlessRunner`를 동적으로 불러 연결한다.
+- `run_log.py`: 진행 줄을 `logs/wetax_<YYYYMMDD>.log`에 덧붙이는 `RunLog`. 성명은 명단 순번으로 바꾸고 과세대상·주소·주민번호 조각을 가린다. 어떤 메서드도 예외를 내지 않는다.
 - `python_launcher.py`: 3.12가 아니면 3.12로 다시 실행. 저장소 `.venv`(uv로 만든 3.12) → 직접 설치한 3.12 순으로 찾고, 없으면 uv로 `.venv`를 만든다(`py -m wetax.python_launcher setup|status`).
 - `ime.py`: Tk 위젯의 Windows IME 조합 글꼴 맞추기.
 
@@ -49,5 +50,6 @@
 - `tests/test_captcha_browser.py`: 로컬 HTML로 위택스 마크업 재현. 이미지 재다운로드 금지, id 없는 화면의 대체 탐색, iframe 안 CAPTCHA, 새로고침 후 새 src 대기, [확인] 버튼 우선순위와 새로고침/음성 제외, 화면의 다른 [확인]은 누르지 않고 Enter, 풀이 중 중지 전달, 레이어 알림 닫기, 오답 시 재시도, 6자리 아닌 답 거부, iframe 입력 + 부모 알림, 수단 없음 → `False`.
 - `tests/test_issuance.py`의 `BatchListTests`: 머리글·숫자 셀·연도 역순, 앞자리 0 복원, 모든 틀린 행 보고(빈 이름·자릿수·범위·연도 형식·중복), 0명·501명, 실제 xlsx를 읽고 파일이 바뀌지 않음. `BatchTemplateTests`: 양식 머리글·텍스트 형식·빈 양식 거부·채운 뒤 읽기, 양식 저장 버튼(저장·열기·취소·잠긴 파일).
 - `tests/test_python_launcher.py`: 가드 환경변수·EXE·이미 3.12면 무동작, 찾은 인터프리터로 재실행 후 자식 종료 코드로 종료, 3.12·uv 없으면 안내 후 멈춤, uv로 `.venv` 생성 단계·실패 시 미완성 표시·requirements 변경 감지, `-m` 재실행, 실제 3.14→3.12 재실행, 3.14만 있는 PC 흉내(uv 없음 → 멈춤, `WETAX_UV_E2E=1`이면 uv가 3.12를 받아 `.venv`에서 다시 뜸).
+- `tests/test_run_log.py`: 파일에 성명·주소·주민번호 조각·화면 HTML이 남지 않음, 순번·신청번호는 남음, 쓰기 실패 때 한 번만 알리고 발급은 끝까지 감, `logs/`가 Git에서 빠짐.
 - `tests/test_ime.py`: 여러 배율에서 IME 글꼴 높이·이름이 Tk 글꼴과 같은지 실제 API로 다시 읽어 확인.
 - 추가 테스트도 위택스·2CAPTCHA에 접속하지 않는다. 실제 캡처를 fixture로 넣을 때는 파일 이름을 정답으로 짓는다.

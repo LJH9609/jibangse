@@ -21,7 +21,7 @@
 
 ## 모듈 경계
 
-- `wetax/` 핵심 모듈(`batch`, `captcha`, `captcha_browser`, `credentials`, `ime`, `official_print`, `python_launcher`)은 앱 본체(`지방세_v<버전>.py`)를 import하지 않는다. 고정 진입점 `wetax/headless.py`만 실행 시점에 동적으로 `지방세_v*.py`를 불러 `HeadlessRunner`를 연결한다.
+- `wetax/` 핵심 모듈(`batch`, `captcha`, `captcha_browser`, `credentials`, `ime`, `official_print`, `python_launcher`, `run_log`)은 앱 본체(`지방세_v<버전>.py`)를 import하지 않는다. 고정 진입점 `wetax/headless.py`만 실행 시점에 동적으로 `지방세_v*.py`를 불러 `HeadlessRunner`를 연결한다.
 - `wetax/batch.py`는 명단을 읽고 검사하고, 빈 양식을 새로 만드는 것만 한다. 브라우저·GUI·파일 삭제를 하지 않는다. 사용자가 채운 명단 파일을 저장(쓰기)하는 코드는 금지 — 쓰기는 `make_template`의 새 빈 양식뿐이다.
 - 빈 양식에 예시 데이터 행을 넣지 않는다. 예시 행을 지우지 않고 실행하면 그 행이 실제 처리 대상이 된다.
 - openpyxl은 사용자 명단을 **읽는** 데만 쓴다. 위택스에 올리는 서식은 openpyxl로 만들지 않는다.
@@ -61,6 +61,11 @@
 
 - `위임자등록서식.xlsx`는 위택스가 준 원본이다. openpyxl 등으로 다시 저장하지 않는다. 생성 코드는 zip 안의 `xl/sharedStrings.xml`만 바꾸고 나머지 파일은 bytes 그대로 복사한다.
 - A3·B3는 공유 문자열 셀(`t="s"`)이어야 한다. 서식을 교체할 때 이 조건을 확인한다.
+
+## 진행 기록 파일
+
+- 진행 줄은 `App.log`·`HeadlessRunner.log`를 거쳐 `RUN_LOG`로만 파일에 쓴다. 성명·과세대상·주민번호를 가리지 않은 줄을 파일에 쓰는 코드는 금지. 새 실행 경로를 만들면 시작할 때 `RUN_LOG.begin`, 조회 직후 `RUN_LOG.hide_targets`를 부른다.
+- 기록 실패가 작업을 멈추면 안 된다. `RunLog`의 메서드는 예외를 내지 않는다.
 
 ## 저장 파일 이름
 

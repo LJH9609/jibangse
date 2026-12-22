@@ -35,7 +35,7 @@ class RunLog:
         self._names = {}          # 공백을 뺀 이름 -> 파일에 대신 적을 말
         self._name_pattern = None
         self._digits = set()      # 주민번호 앞·뒤·전체
-        self._targets = set()
+        self._targets = set()     # 공백을 뺀 과세대상
         self._failed = False
 
     def begin(self, people):
@@ -66,22 +66,36 @@ class RunLog:
         """조회된 과세내역의 과세대상(주소·차량번호 등)을 가릴 말로 등록한다."""
         try:
             targets = {" ".join(str(item.get("과세대상") or "").split()) for item in items}
+            compact = {"".join(t.split()) for t in targets if len(t) >= MIN_TARGET_LENGTH}
             with self._lock:
-                self._targets.update(t for t in targets if len(t) >= MIN_TARGET_LENGTH and not t.isdigit())
+                self._targets.update(t for t in compact if not t.isdigit())
         except Exception:
             pass
 
+    def _hide_known_targets(self, text):
+        """등록된 과세대상을 가린다. 공백·줄바꿈이 어디에 끼어도 찾도록 공백을 뺀 글에서 찾는다."""
+        places = [i for i, char in enumerate(text) if not char.isspace()]
+        compact = "".join(text[i] for i in places)
+        found = sorted((t for t in self._targets if t in compact), key=len, reverse=True)
+        if not found:
+            return text
+        pieces, end = [], 0
+        for match in re.finditer("|".join(map(re.escape, found)), compact):
+            pieces += [text[end:places[match.start()]], "[과세대상 가림]"]
+            end = places[match.end() - 1] + 1
+        return "".join(pieces) + text[end:]
+
     def _hide(self, text):
         text = _HTML_TAIL.sub("[화면 내용 가림]", _CALL_LOG.sub("", text))
-        text = " / ".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
-        text = _QUERY_LINE.sub(r"\1[과세대상 가림]\2", text)
-        for target in sorted((t for t in self._targets if t in text), key=len, reverse=True):
-            text = text.replace(target, "[과세대상 가림]")
-        text = _ADDRESS.sub("[주소 가림]", text)
-        text = re.sub(r"\d+", lambda m: "***" if m.group() in self._digits else m.group(), text)
+        # 줄을 합치면 사이에 "/"가 끼어 줄바꿈으로 갈린 이름·주소를 못 찾으므로 먼저 가린다.
+        # 과세대상 안에 성명이 들어 있을 수 있어 과세대상이 먼저다.
+        text = self._hide_known_targets(text)
         if self._name_pattern is not None:
             text = self._name_pattern.sub(lambda m: self._names["".join(m.group().split())], text)
-        return text
+        text = " / ".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
+        text = _QUERY_LINE.sub(r"\1[과세대상 가림]\2", text)
+        text = _ADDRESS.sub("[주소 가림]", text)
+        return re.sub(r"\d+", lambda m: "***" if m.group() in self._digits else m.group(), text)
 
     def write(self, text):
         """한 줄을 덧붙인다. 처음 실패했을 때만 화면에 보여 줄 안내를 돌려준다."""

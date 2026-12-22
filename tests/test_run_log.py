@@ -52,6 +52,25 @@ def test_customer_details_never_reach_the_file(run_log, line):
         assert secret not in text
 
 
+@pytest.mark.parametrize('line', [
+    '홍\n가상 신청번호 202612230000012345', '홍가\r\n  상 신청번호 202612230000012345',
+    '가상특별시 가상구\n가상동 123-4 가상아파트\n101동 1203호 홍가상 신청번호 202612230000012345',
+    '가상특별시 가상구 가상동 123-4 가상아\n파트 101동 1203호\n홍가상\n신청번호 202612230000012345',
+])
+def test_details_broken_by_line_breaks_are_hidden_but_ids_stay(run_log, line):
+    run_log.write(line)
+    text = text_of(run_log.folder)
+    for secret in ('홍', '가상', '123-4', '파트', '101동', '1203호'):
+        assert secret not in text
+    assert '[명단 7번]' in text and '신청번호 202612230000012345' in text
+
+
+def test_target_that_contains_the_customer_name_is_hidden_whole(run_log):
+    run_log.hide_targets([dict(과세대상='홍가상 소유 77-1 별채')])
+    run_log.write('[대화상자] 홍가상 소유 77-1 별채 확인')
+    assert '77-1' not in text_of(run_log.folder) and '별채' not in text_of(run_log.folder)
+
+
 def test_row_number_and_request_id_stay_searchable(run_log):
     run_log.write('출력: 홍가상 신청번호 202612230000012345 (PDF 뷰어 열기)')
     run_log.write('7행 홍가상: 완료 - PDF 1개')

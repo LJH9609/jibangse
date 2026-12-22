@@ -87,7 +87,7 @@ WETAX_CERT_LIST = "https://www.wetax.go.kr/etq/etm/cti/G010401M91.do"    # 문�
 WETAX_RESULT_WAIT_SEC = 360     # 신청 후 민원상태 '완료'를 기다리는 최대 시간(위택스 안내: 5분 후 확인)
 PRINT_RENDER_WAIT_SEC = 60
 PRINT_CHECK_NEEDED = "신청 완료·출력 확인 필요"
-# 읽은 행 수가 화면 안내와 다르거나 쪽 나눔이 보이는 사람. 발급은 했지만 빠진 항목이 있을 수 있어 완료로 세지 않는다.
+# 화면 안내보다 덜 읽은 것으로 보이거나 건수를 확인하지 못한 사람. 발급은 했지만 빠진 항목이 있을 수 있어 완료로 세지 않는다.
 COUNT_CHECK_NEEDED = "조회 건수 확인 필요"
 COUNT_CHECK_GUIDE = ("그대로 다시 실행하면 이미 신청한 항목이 중복 신청될 수 있습니다. "
                      "위택스에서 빠진 항목이 있는지 확인하고 빠진 것만 신청하세요.")
@@ -1038,8 +1038,10 @@ class WetaxBot:
     def _log_search_diagnostics(self, year, rows):
         """실제 위택스 화면으로만 확인할 수 있는 사실을 로그에 남긴다(값은 남기지 않는다).
         - 행 데이터의 항목 이름: 연도 항목이 있으면 범위 검색 1회로 바꿀 수 있다.
-        - 페이지 나누기 흔적·'총 N건' 문구와 읽은 행 수의 차이: 한 페이지만 읽고 있는지 확인.
-          이 두 가지는 count_check_notes에도 적어 그 사람 결과를 「조회 건수 확인 필요」로 만든다."""
+        - '총 N건' 문구, 읽은 행 수, 쪽 나눔 요소: 한 페이지만 읽고 있는지 확인.
+        덜 읽은 것으로 보이거나 확인 자체를 못 하면 count_check_notes에 적어 그 사람 결과를
+        「조회 건수 확인 필요」로 만든다. '총 N건'이 있으면 그 수로만 판단하고(쪽 나눔 요소는 한 쪽짜리
+        결과에도 늘 있을 수 있다), 없을 때만 2쪽 이상이나 다음 쪽이 실제로 있는지 본다."""
         try:
             info = self.page.evaluate("""() => {
                 const first = document.querySelector('input[name=chkItem]');
@@ -1048,28 +1050,51 @@ class WetaxBot:
                 const pop = document.querySelector('#popTxtDtcn');
                 const text = pop ? (pop.innerText || '').replace(/\\s+/g, ' ') : '';
                 const total = text.match(/총\\s*([\\d,]+)\\s*건/);
-                const paging = pop && pop.querySelector(
-                    '[class*=paging], [class*=pagination], [class*=pager], [id*=paging], [id*=pagination]');
+                const boxes = pop ? Array.from(pop.querySelectorAll(
+                    '[class*=paging], [class*=pagination], [class*=pager], [id*=paging], [id*=pagination]')) : [];
+                const shown = el => el.getClientRects().length > 0;
+                // 보이는 쪽 번호가 2 이상("1/3" 꼴 포함). 한 쪽 행 수를 고르는 select의 숫자는 쪽 번호가 아니다.
+                const hasLaterNumber = box => {
+                    const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+                    while (walker.nextNode()) {
+                        const parent = walker.currentNode.parentElement;
+                        if (parent.closest('select, script, style') || !shown(parent)) continue;
+                        const numbers = walker.currentNode.data.split(/[\\s\\/|]+/).filter(t => /^\\d+$/.test(t));
+                        if (numbers.some(n => Number(n) >= 2)) return true;
+                    }
+                    return false;
+                };
+                // 누를 수 있는 [다음]. 이동할 쪽이 적혀 있으면 2쪽 이상일 때만 다음 쪽이 있는 것으로 본다.
+                const hasNext = box => Array.from(box.querySelectorAll('a, button, [role=button]')).some(el => {
+                    const img = el.querySelector('img');
+                    const label = [el.textContent, el.title, el.getAttribute('aria-label'), el.className,
+                                   img && img.alt].join(' ');
+                    if (!/다음|next/i.test(label) || !shown(el)) return false;
+                    if (el.closest('[disabled], [aria-disabled=true], .disabled')) return false;
+                    const move = [el.getAttribute('onclick'), el.getAttribute('href')].join(' ');
+                    const target = el.dataset.page || (move.match(/page\\w*=(\\d+)/i)
+                                                       || move.match(/\\(\\s*['"]?(\\d+)/) || [])[1];
+                    return !target || !(Number(target) < 2);
+                });
                 return {keys: data ? Object.keys(data) : [], total: total ? total[1] : null,
-                        paging: !!paging};
+                        paging: boxes.length > 0, more: boxes.some(box => hasLaterNumber(box) || hasNext(box))};
             }""")
-        except Exception:
+            total = int(info["total"].replace(",", "")) if info["total"] else None
+        except Exception as exc:
+            self.log(f"{year}년 건수 확인: 화면의 건수를 읽지 못했습니다({type(exc).__name__}), 읽은 행 {len(rows)}건")
+            self.count_check_notes[year] = f"{year}년 건수 확인 못 함(읽은 행 {len(rows)}건)"
             return
         if info["keys"] and "keys" not in self._diag_logged:
             self._diag_logged.add("keys")
             self.log("과세내역 행 데이터 항목(실제 화면 확인용): " + ", ".join(info["keys"]))
-        reasons = []
-        if info["paging"]:
-            reasons.append("쪽 나눔 표시 있음")
-        if info["paging"] and "paging" not in self._diag_logged:
-            self._diag_logged.add("paging")
-            self.log("조회 팝업에 페이지 나누기 요소가 있습니다 - 한 페이지만 읽고 있는지 확인이 필요합니다.")
-        if info["total"] and int(info["total"].replace(",", "")) != len(rows):
-            self.log(f"{year}년 안내 문구 '총 {info['total']}건'과 읽은 행 수 {len(rows)}건이 다릅니다"
-                     " - 페이지 나누기 여부를 확인하세요.")
-            reasons.append(f"화면 안내 총 {info['total']}건·읽은 행 {len(rows)}건")
-        if reasons:
-            self.count_check_notes[year] = f"{year}년 " + "·".join(reasons)
+        self.log(f"{year}년 건수 확인: 화면 {'총 건수 표시 없음' if total is None else f'총 {total}건'}, "
+                 f"읽은 행 {len(rows)}건, 쪽 나눔 요소 {'있음' if info['paging'] else '없음'}"
+                 + (", 다음 쪽 있음" if info["more"] else ""))
+        if total is not None:
+            if total != len(rows):
+                self.count_check_notes[year] = f"{year}년 화면 안내 총 {total}건·읽은 행 {len(rows)}건"
+        elif info["more"]:
+            self.count_check_notes[year] = f"{year}년 다음 쪽이 있음(읽은 행 {len(rows)}건)"
 
     def query_tax_items(self, name, rrn, years, wait_captcha):
         """조회 화면을 복구해 최대 3회 시도한다. 등록/발급은 반복하지 않는다."""

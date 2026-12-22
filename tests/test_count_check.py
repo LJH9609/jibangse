@@ -27,7 +27,9 @@ def make_bot(info_by_year, rows_by_year, log=None):
 
     def search(year):
         rows = [dict(r) for r in rows_by_year.get(year, [])]
-        bot.page.evaluate.return_value = dict(dict(keys=[], total=None, paging=False), **info_by_year.get(year, {}))
+        bot.page.evaluate.return_value = dict(dict(keys=[], total=None, paging=False, more=False),
+                                               **info_by_year.get(year, {}))
+        bot.page.evaluate.side_effect = info_by_year.get(year, {}).get('error')
         bot._log_search_diagnostics(year, rows)
         return rows
     bot.search_year = search
@@ -59,7 +61,9 @@ def run_headless(bot, people, select=None):
         return runner.run(people)
 
 
-SUSPICIOUS = [dict(total='1,012'), dict(paging=True), dict(total='1', paging=True)]
+SUSPICIOUS = [dict(total='1,012'), dict(paging=True, more=True), dict(total='3', paging=True),
+              dict(error=RuntimeError('가상 화면 읽기 오류')), dict(total=',')]
+FINE = [dict(total='1'), dict(total='1', paging=True), dict(total='1', paging=True, more=True), dict(paging=True)]
 
 
 @pytest.mark.parametrize('info', SUSPICIOUS)
@@ -93,7 +97,7 @@ def test_only_the_suspicious_person_is_marked(tmp_path):
     """쪽 나눔 로그는 한 번만 남지만 표시는 사람마다 따로 붙고 다음 사람에게 옮지 않는다."""
     people = [batch.Person(2, '가상하나', RRN, [2024]), batch.Person(3, '가상둘', RRN, [2025]),
               batch.Person(4, '가상셋', RRN, [2024])]
-    bot = make_bot({2024: dict(paging=True), 2025: dict(total='1')},
+    bot = make_bot({2024: dict(paging=True, more=True), 2025: dict(total='1')},
                    {2024: [item('A')], 2025: [item('B')]})
     result = run_headless(bot, people)
     assert [r[2] for r in result['results']] == [STATUS, '완료', STATUS]
@@ -116,13 +120,25 @@ def test_select_that_drops_everything_still_reports_the_count_problem():
     bot.issue_selected.assert_not_called()
 
 
-def test_matching_total_is_done_and_deletes_the_list(tmp_path):
+@pytest.mark.parametrize('info', FINE)
+def test_matching_total_or_a_single_page_is_done_and_deletes_the_list(info, tmp_path):
     source = tmp_path / '명단.xlsx'
     source.write_bytes(b'x')
-    bot = make_bot({2025: dict(total='1')}, {2025: [item('A')]})
+    bot = make_bot({2025: info}, {2025: [item('A')]})
     boxes = run_gui_batch(bot, [batch.Person(2, '가상고객', RRN, [2025])], source)
     assert not source.exists()
     assert '완료 1명' in boxes.showinfo.call_args.args[1]
+
+
+@pytest.mark.parametrize('info,expected', [
+    (dict(total='1', paging=True), ('총 1건', '읽은 행 1건', '쪽 나눔 요소 있음')),
+    (dict(), ('총 건수 표시 없음', '읽은 행 1건', '쪽 나눔 요소 없음')),
+])
+def test_every_search_logs_what_the_screen_showed(info, expected):
+    log = Mock()
+    make_bot({2025: info}, {2025: [item('A')]}, log).search_year(2025)
+    line = next(c.args[0] for c in log.call_args_list if '건수 확인' in c.args[0])
+    assert all(part in line for part in expected)
 
 
 def test_failure_keeps_its_status_and_mentions_the_count_problem():
